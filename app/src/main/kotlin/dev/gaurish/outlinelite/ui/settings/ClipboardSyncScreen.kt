@@ -74,8 +74,8 @@ fun ClipboardSyncScreen(onBack: () -> Unit) {
         !clipboardSync -> "Off. Copy on one device, paste on another."
         !overlayGranted ->
             "Grant \"Display over other apps\" to read the clipboard in the background"
-        clipboardState.phase == ClipboardSyncPhase.WAITING_FOR_VPN ->
-            "Waiting for the VPN connection"
+        clipboardState.phase == ClipboardSyncPhase.WAITING_FOR_LINK ->
+            "Waiting for the relay link"
         clipboardState.phase == ClipboardSyncPhase.ERROR ->
             clipboardState.lastMessage ?: "Clipboard sync error"
         else -> clipboardState.lastMessage ?: "On. Text and images sync across your devices."

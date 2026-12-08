@@ -6,7 +6,7 @@
 
 ## 1. Security & Privacy Guarantees
 
-* **Zero Wi-Fi Leakage:** No local network broadcasts, no mDNS/Bonjour, no ARP probes, and no raw internet UDP hole punching. All traffic flows strictly into the VPN's TUN interface.
+* **Zero Wi-Fi Leakage:** No local network broadcasts, no mDNS/Bonjour, no ARP probes, and no raw internet UDP hole punching. With the VPN on, every byte flows strictly into the VPN's TUN interface; with it off, the relay socket is carried by the access key's Shadowsocks stream and nothing touches the local network either (see 1c).
 * **Double-Layer Encryption:**
   1. *Outer Layer:* Shadowsocks AEAD (`chacha20-ietf-poly1305` or `aes-256-gcm`). Hides everything from local Wi-Fi, ISP, and cellular carriers.
   2. *Inner Layer:* End-to-End Ephemeral Key Exchange (**NIST P-256 / secp256r1 ECDH**) + Key Derivation (**HKDF-SHA256**) + Authenticated Streaming (**AES-256-GCM**).
@@ -125,6 +125,61 @@ WebSocket peers cleanly, and then exits.
 
 Limits: 1 MiB plaintext chunks, 4 MiB maximum ciphertext chunk, 65,536 chunks
 per transfer (64 GiB at 1 MiB), and 4 concurrent chunk workers per side.
+
+---
+
+## 1c. Off-tunnel relay link (v3.2)
+
+The relay is reached *through* Shadowsocks, not *by* it: the tunnel is what
+puts the phone's packets on the VPS in the first place, and the relay's
+loopback alias is what the SS server connects to once they arrive. Nothing
+about that hop involves the TUN device, so the same access key can carry one
+connection on its own.
+
+`go/outlinev` exposes that as a loopback forwarder:
+
+```go
+addr, err := outlinev.StartRelayForwarder(accessKeyJSON, "198.51.100.1:9876")
+// addr == "127.0.0.1:41234"; every accepted connection is dialled to the
+// relay target through the Shadowsocks server named by accessKeyJSON.
+```
+
+- **No server change.** The relay keeps binding its loopback alias and keeps
+  requiring `X-Gaur-Token`. There is no new listener, port, certificate, or
+  bind-guard exception.
+- **Same outer layer.** SS AEAD over the same server with the same cipher:
+  server authentication, integrity, and metadata confidentiality are
+  unchanged. The only difference is that the phone's other apps no longer
+  ride it.
+- **Same guard.** The target must still be a loopback, private, link-local, or
+  TEST-NET IP literal — no hostnames, so no DNS lookup leaves the encrypted
+  stream. The forwarder enforces this in Go as well as the client check in
+  Kotlin, and the listener itself is `127.0.0.1`-only, so `RelayHosts` keeps
+  accepting the resulting address.
+- **Client side.** `ClusterLinkPolicy` names the owner of the link (`TUNNEL`,
+  `DIRECT`, `NONE`); `RelayEndpoint` hands every call site the one address to
+  use; `DirectRelay` owns the forwarder; `ClusterService` is a `specialUse`
+  foreground service that exists only while the direct link does. The link is
+  torn down, along with in-flight transfers, as soon as the policy says so.
+- **Setting.** *Settings → Share without the VPN*, default on. Off restores
+  the previous behaviour where the peer plane exists only while the tunnel is
+  up.
+- **Controls.** Two controls, named for what they carry:
+
+  | State | Primary | Companion |
+  | --- | --- | --- |
+  | tunnel up | Disconnect gaurPN — clears the link switch and stops the tunnel | Disconnect VPN — stops the tunnel, link re-homes on the direct route |
+  | link up, tunnel down | Disconnect gaurPN — ends both | Connect VPN — starts the tunnel, link hands over to it |
+  | all down | Connect gaurPN — arms the link only, tunnel stays off | Connect VPN — starts the tunnel, and sharing rides it |
+  | no cluster key | Add server | — |
+
+  A connected tunnel always carries the link regardless of the link switch,
+  so a session started from the QS tile or at boot never comes up without
+  sharing. "Connect gaurPN" is hidden when *Share without the VPN* is off,
+  because there is then no route for it to take.
+- **What it is not.** It is not a LAN mode: there is still no discovery, no
+  broadcast, and no direct device-to-device path. The phone talks to the VPS
+  and to nothing else.
 
 ---
 
@@ -265,7 +320,9 @@ the UI uses the same crypto and relay paths as the CLI.
 
 ## 4. Android Client (`gaurPN`)
 
-1. Open `gaurPN` and connect to your Outline VPN.
+1. Open `gaurPN`. Connect to your Outline VPN, or leave it off and keep
+   **Share without the VPN** enabled — cluster devices are reachable either
+   way.
 2. In **Settings**, tap **File Sharing Settings** to set your device name and paste your `Cluster Token`.
 3. On the **Home Screen**, a **"Cluster Devices"** card appears below the VPN status ring showing online peers.
 4. Tap any device to pick a file and initiate instant transfer.

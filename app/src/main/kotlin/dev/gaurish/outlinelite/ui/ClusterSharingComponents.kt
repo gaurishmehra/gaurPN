@@ -390,18 +390,23 @@ fun ShareTargetDialog(
     val offlineTrusted = remember(trustedDevices, otherPeers) {
         trustedDevices.filter { device -> otherPeers.none { it.id == device.id } }
     }
-    val isVpnConnected = tunnelStatus.phase == TunnelPhase.CONNECTED
-    val hasAvailablePeers = isVpnConnected && otherPeers.isNotEmpty()
+    // The dialog is about the link, not the tunnel: the relay may be carried
+    // through the VPN *or* by the access key's own stream, and only the link
+    // phase knows which.
+    val linkReady = link == RelayLinkPhase.ONLINE
+    val hasAvailablePeers = linkReady && otherPeers.isNotEmpty()
     val emptyStateMessage = when {
-        !isVpnConnected && tunnelStatus.phase == TunnelPhase.CONNECTING -> R.string.share_waiting_for_vpn
-        !isVpnConnected && tunnelStatus.phase == TunnelPhase.RECONNECTING ->
-            R.string.share_vpn_reconnecting
-        !isVpnConnected && tunnelStatus.phase == TunnelPhase.STOPPING -> R.string.share_vpn_stopping
-        !isVpnConnected -> R.string.share_connect_vpn
         token.isBlank() -> R.string.share_configure_cluster
         link == RelayLinkPhase.AUTH_FAILED -> R.string.share_relay_auth_failed
         link == RelayLinkPhase.UNREACHABLE -> R.string.share_relay_unreachable
         link == RelayLinkPhase.CONNECTING -> R.string.share_relay_connecting
+        link == RelayLinkPhase.DISABLED && tunnelStatus.phase == TunnelPhase.CONNECTING ->
+            R.string.share_waiting_for_vpn
+        link == RelayLinkPhase.DISABLED && tunnelStatus.phase == TunnelPhase.RECONNECTING ->
+            R.string.share_vpn_reconnecting
+        link == RelayLinkPhase.DISABLED && tunnelStatus.phase == TunnelPhase.STOPPING ->
+            R.string.share_vpn_stopping
+        link == RelayLinkPhase.DISABLED -> R.string.share_connect_vpn
         else -> R.string.share_no_devices
     }
 
@@ -504,7 +509,7 @@ fun ShareTargetDialog(
                     }
                 }
 
-                if (isVpnConnected && offlineTrusted.isNotEmpty()) {
+                if (linkReady && offlineTrusted.isNotEmpty()) {
                     Spacer(Modifier.height(12.dp))
                     Text(
                         "Offline. Queued until it reconnects.",
@@ -545,29 +550,28 @@ fun ShareTargetDialog(
         },
         confirmButton = {
             when {
-                tunnelStatus.phase == TunnelPhase.DISCONNECTED -> {
-                    Button(onClick = onConnectToVpn) {
-                        Text(stringResource(R.string.share_connect_vpn_action))
+                link == RelayLinkPhase.ONLINE && otherPeers.isEmpty() && token.isNotBlank() -> {
+                    Button(onClick = { RelayManager.refreshDevices(context) }) {
+                        Text(stringResource(R.string.share_refresh_devices))
                     }
                 }
-                tunnelStatus.phase == TunnelPhase.CONNECTING -> {
+                link == RelayLinkPhase.CONNECTING -> {
                     Button(onClick = {}, enabled = false) {
                         Text(stringResource(R.string.share_connecting))
                     }
                 }
-                tunnelStatus.phase == TunnelPhase.RECONNECTING -> {
-                    Button(onClick = {}, enabled = false) {
-                        Text(stringResource(R.string.status_reconnecting))
+                // No link and no tunnel attempt in flight: the only way to get
+                // one is to turn the VPN on, unless the off-tunnel setting is
+                // what is missing (the empty-state text says which).
+                link == RelayLinkPhase.DISABLED &&
+                    tunnelStatus.phase == TunnelPhase.DISCONNECTED -> {
+                    Button(onClick = onConnectToVpn) {
+                        Text(stringResource(R.string.share_connect_vpn_action))
                     }
                 }
-                tunnelStatus.phase == TunnelPhase.STOPPING -> {
+                link == RelayLinkPhase.DISABLED -> {
                     Button(onClick = {}, enabled = false) {
-                        Text(stringResource(R.string.share_disconnecting))
-                    }
-                }
-                isVpnConnected && token.isNotBlank() && otherPeers.isEmpty() -> {
-                    Button(onClick = { RelayManager.refreshDevices(context) }) {
-                        Text(stringResource(R.string.share_refresh_devices))
+                        Text(stringResource(R.string.share_connecting))
                     }
                 }
             }

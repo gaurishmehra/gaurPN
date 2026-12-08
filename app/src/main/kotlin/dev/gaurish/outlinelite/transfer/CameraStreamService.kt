@@ -279,8 +279,7 @@ class CameraStreamService : Service() {
             return
         }
         val (relayToken, peerCryptoKey) = Crypto.deriveSubKeys(token)
-        val host = runCatching { KeyRepository.getRelayAddress(this) }.getOrDefault("")
-            .ifBlank { RelayManager.RELAY_HOST }
+        val host = runCatching { RelayEndpoint.host(this) }.getOrDefault("")
         if (!RelayHosts.isInTunnelHost(host)) {
             Log.w(TAG, "Refusing relay host for camera session")
             stopSession()

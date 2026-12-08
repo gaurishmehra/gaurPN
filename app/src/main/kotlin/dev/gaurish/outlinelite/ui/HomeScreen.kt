@@ -54,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -84,10 +85,13 @@ import androidx.lifecycle.repeatOnLifecycle
 import dev.gaurish.outlinelite.data.AccessKey
 import dev.gaurish.outlinelite.data.TransferHistoryEntry
 import dev.gaurish.outlinelite.data.TransferHistoryRepository
+import dev.gaurish.outlinelite.data.TransferSettingsRepository
+import dev.gaurish.outlinelite.transfer.ClusterLinkPolicy
 import dev.gaurish.outlinelite.transfer.ClusterPeer
 import dev.gaurish.outlinelite.transfer.RelayLinkPhase
 import dev.gaurish.outlinelite.transfer.RelayManager
 import dev.gaurish.outlinelite.tunnel.TunnelPhase
+import dev.gaurish.outlinelite.tunnel.TunnelService
 import dev.gaurish.outlinelite.tunnel.TunnelStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -99,12 +103,20 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private fun phaseLabel(phase: TunnelPhase): String = when (phase) {
-    TunnelPhase.CONNECTED -> "Connected"
-    TunnelPhase.CONNECTING -> "Connecting"
-    TunnelPhase.RECONNECTING -> "Reconnecting"
-    TunnelPhase.STOPPING -> "Disconnecting"
-    TunnelPhase.DISCONNECTED -> "Not connected"
+/**
+ * The headline names the state the user actually cares about: whether their
+ * devices are reachable. "Sharing only" is the tunnel-less link, which the
+ * panel paints in the warning colour because nothing else on the phone is
+ * inside the VPN.
+ */
+private fun stateLabel(phase: TunnelPhase, link: RelayLinkPhase): String = when {
+    phase == TunnelPhase.CONNECTED -> "Connected"
+    phase == TunnelPhase.CONNECTING -> "Connecting"
+    phase == TunnelPhase.RECONNECTING -> "Reconnecting"
+    phase == TunnelPhase.STOPPING -> "Disconnecting"
+    link == RelayLinkPhase.ONLINE -> "Sharing only"
+    link == RelayLinkPhase.CONNECTING -> "Connecting"
+    else -> "Not connected"
 }
 
 @Composable
@@ -198,7 +210,6 @@ fun HomeScreen(
                 item {
                     Reveal(2, motionEnabled) {
                         DevicesSection(
-                            connected = connected,
                             reconnecting = status.phase == TunnelPhase.RECONNECTING,
                             onOpenSettings = onOpenSettings,
                             onBrowsePeer = onBrowsePeer,
@@ -276,7 +287,6 @@ fun HomeScreen(
                     ) {
                         Reveal(3, motionEnabled) {
                             DevicesSection(
-                                connected = connected,
                                 reconnecting = status.phase == TunnelPhase.RECONNECTING,
                                 onOpenSettings = onOpenSettings,
                                 onBrowsePeer = onBrowsePeer,
@@ -346,6 +356,16 @@ private fun ConnectionPanel(
     onAddServer: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val link by RelayManager.link.collectAsStateWithLifecycle()
+    val offTunnelAllowed by TransferSettingsRepository.observeShareWithoutVpn(context)
+        .collectAsStateWithLifecycle(initialValue = true)
+    val vpnLive = status.phase == TunnelPhase.CONNECTED
+    // Sharing without the tunnel is the one state worth colouring: the peer
+    // plane is up, but nothing else on the phone is inside the VPN.
+    val offTunnel = ClusterLinkPolicy.offTunnelLive(vpnLive, link == RelayLinkPhase.ONLINE)
+    val accent = if (offTunnel) scheme.error else scheme.primary
     // The phase word lifts 10 dp: enough to read as a change of state, small
     // enough that it never looks like the layout is moving.
     val phaseSlide = with(LocalDensity.current) { 10.dp.roundToPx() }
@@ -356,11 +376,13 @@ private fun ConnectionPanel(
         ) {
             GaitRing(
                 phase = status.phase,
+                live = vpnLive || offTunnel,
+                accent = accent,
                 modifier = Modifier.size(if (compact) 96.dp else 132.dp),
             )
             Column(Modifier.weight(1f)) {
                 AnimatedContent(
-                    targetState = status.phase,
+                    targetState = stateLabel(status.phase, link),
                     transitionSpec = {
                         (
                             fadeIn(tween(Motion.Enter, easing = Motion.EmphasizedDecelerate)) +
@@ -386,13 +408,13 @@ private fun ConnectionPanel(
                     modifier = Modifier.semantics {
                         liveRegion = LiveRegionMode.Polite
                     },
-                ) { phase ->
+                ) { label ->
                     Text(
-                        phaseLabel(phase),
+                        label,
                         fontSize = if (compact) 24.sp else 30.sp,
                         lineHeight = if (compact) 30.sp else 36.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = scheme.onBackground,
+                        color = if (offTunnel) scheme.error else scheme.onBackground,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
@@ -430,14 +452,43 @@ private fun ConnectionPanel(
         }
 
         Spacer(Modifier.height(20.dp))
-        PrimaryAction(
+        ConnectionActions(
             phase = status.phase,
+            link = link,
             hasKey = hasKey,
             keysLoaded = keysLoaded,
             compact = compact,
-            onConnectToggle = onConnectToggle,
+            offTunnel = offTunnel,
+            offTunnelAllowed = offTunnelAllowed,
+            onConnectSharing = {
+                // Sharing on its own: arm the link and leave the tunnel alone,
+                // so the direct route carries it.
+                scope.launch { TransferSettingsRepository.setClusterLinkEnabled(context, true) }
+            },
+            onConnectToggle = {
+                // Connect implies sharing: the link switch is re-armed before
+                // the tunnel starts, so a session never comes up without it.
+                scope.launch { TransferSettingsRepository.setClusterLinkEnabled(context, true) }
+                onConnectToggle()
+            },
+            onDisconnectVpn = {
+                // Only the tunnel goes. The link is left alone, so the policy
+                // re-homes it on the direct route and devices stay reachable.
+                TunnelService.stop(context)
+            },
+            onDisconnectAll = {
+                // Stop the link first, then the tunnel: the other order would
+                // let a still-live tunnel re-arm sharing on its way out.
+                scope.launch { TransferSettingsRepository.setClusterLinkEnabled(context, false) }
+                TunnelService.stop(context)
+            },
             onAddServer = onAddServer,
         )
+
+        if (offTunnel) {
+            Spacer(Modifier.height(12.dp))
+            OffTunnelNote()
+        }
 
         LiveStats(status, activeKey)
 
@@ -471,12 +522,80 @@ private fun ConnectionPanel(
 }
 
 @Composable
-private fun PrimaryAction(
+private fun ConnectionActions(
     phase: TunnelPhase,
+    link: RelayLinkPhase,
     hasKey: Boolean,
     keysLoaded: Boolean,
     compact: Boolean,
+    offTunnel: Boolean,
+    offTunnelAllowed: Boolean,
     onConnectToggle: () -> Unit,
+    onConnectSharing: () -> Unit,
+    onDisconnectVpn: () -> Unit,
+    onDisconnectAll: () -> Unit,
+    onAddServer: () -> Unit,
+) {
+    // gaurPN and the VPN are two decisions, in both directions: sharing can
+    // run with no tunnel, and the tunnel can go while sharing stays. The
+    // gaurPN control is the primary one because that is the app's own
+    // network; the VPN is the optional carrier for everything else.
+    val vpnLive = phase == TunnelPhase.CONNECTED
+    val linkLive = link == RelayLinkPhase.ONLINE
+    val anythingLive = vpnLive || linkLive
+    val busy = phase == TunnelPhase.CONNECTING ||
+        phase == TunnelPhase.RECONNECTING ||
+        phase == TunnelPhase.STOPPING
+    val pair = !busy && (anythingLive || offTunnelAllowed)
+    val secondary = when {
+        vpnLive -> "Disconnect VPN"
+        anythingLive -> "Connect VPN"
+        pair -> "Connect VPN"
+        else -> null
+    }
+    Row(
+        modifier = if (compact) Modifier.fillMaxWidth() else Modifier,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SharingAction(
+            phase = phase,
+            hasKey = hasKey,
+            keysLoaded = keysLoaded,
+            anythingLive = anythingLive,
+            modifier = when {
+                compact && secondary != null -> Modifier.weight(1f)
+                compact -> Modifier.fillMaxWidth()
+                else -> Modifier.widthIn(min = 240.dp)
+            },
+            onConnectToggle = onConnectToggle,
+            onConnectSharing = onConnectSharing,
+            onDisconnectAll = onDisconnectAll,
+            onAddServer = onAddServer,
+        )
+        if (secondary != null) {
+            SecondaryAction(
+                label = secondary,
+                modifier = if (compact) Modifier.weight(1f) else Modifier.widthIn(min = 180.dp),
+                onClick = when {
+                    vpnLive -> onDisconnectVpn
+                    else -> onConnectToggle
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SharingAction(
+    phase: TunnelPhase,
+    hasKey: Boolean,
+    keysLoaded: Boolean,
+    anythingLive: Boolean,
+    modifier: Modifier,
+    onConnectToggle: () -> Unit,
+    onConnectSharing: () -> Unit,
+    onDisconnectAll: () -> Unit,
     onAddServer: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -488,28 +607,25 @@ private fun PrimaryAction(
     val label = when {
         !keysLoaded -> "Loading"
         addFirst -> "Add server"
-        phase == TunnelPhase.CONNECTED -> "Disconnect"
         phase == TunnelPhase.CONNECTING -> "Cancel"
         phase == TunnelPhase.RECONNECTING -> "Stop trying"
-        phase == TunnelPhase.STOPPING -> "Stopping\u2026"
-        else -> "Connect"
+        phase == TunnelPhase.STOPPING -> "Stopping…"
+        anythingLive -> "Disconnect gaurPN"
+        else -> "Connect gaurPN"
     }
     val enabled = when {
         addFirst -> true
         phase == TunnelPhase.STOPPING -> false
         else -> keysLoaded && (hasKey || phase != TunnelPhase.DISCONNECTED)
     }
-    val modifier = if (compact) {
-        Modifier.fillMaxWidth()
-    } else {
-        Modifier.widthIn(min = 220.dp)
-    }
-        .heightIn(min = 54.dp)
-        .pressScale(interaction, pressedScale = 0.97f)
 
     val action = {
         haptics.select()
-        if (addFirst) onAddServer() else onConnectToggle()
+        when {
+            addFirst -> onAddServer()
+            anythingLive -> onDisconnectAll()
+            else -> onConnectSharing()
+        }
     }
 
     val live = phase == TunnelPhase.CONNECTED
@@ -535,7 +651,9 @@ private fun PrimaryAction(
     Button(
         onClick = action,
         enabled = enabled,
-        modifier = modifier,
+        modifier = modifier
+            .heightIn(min = 54.dp)
+            .pressScale(interaction, pressedScale = 0.97f),
         shape = MaterialTheme.shapes.medium,
         colors = ButtonDefaults.buttonColors(
             containerColor = container,
@@ -544,6 +662,36 @@ private fun PrimaryAction(
             disabledContentColor = scheme.onSurfaceVariant,
         ),
         border = BorderStroke(1.dp, borderColor),
+        interactionSource = interaction,
+    ) {
+        ActionLabel(label)
+    }
+}
+
+/** Outlined companion: the VPN half, either direction. */
+@Composable
+private fun SecondaryAction(
+    label: String,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val haptics = rememberHaptics()
+    val interaction = remember { MutableInteractionSource() }
+    Button(
+        onClick = {
+            haptics.select()
+            onClick()
+        },
+        modifier = modifier
+            .heightIn(min = 54.dp)
+            .pressScale(interaction, pressedScale = 0.97f),
+        shape = MaterialTheme.shapes.medium,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = Color.Transparent,
+            contentColor = scheme.onBackground,
+        ),
+        border = BorderStroke(1.dp, scheme.outline),
         interactionSource = interaction,
     ) {
         ActionLabel(label)
@@ -562,6 +710,39 @@ private fun ActionLabel(label: String) {
         label = "action_label",
     ) { text ->
         Text(text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/**
+ * Says what "Sharing only" costs, once. Red is not decoration here: it is the
+ * difference between "this phone is in the tunnel" and "this phone is
+ * reachable through the server key while everything else is direct".
+ */
+@Composable
+private fun OffTunnelNote() {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.small)
+            .background(scheme.errorContainer.copy(alpha = 0.28f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(3.dp, 20.dp)
+                .clip(CircleShape)
+                .background(scheme.error)
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            "Not in the VPN. Devices reach the relay through this server's key; " +
+                "the rest of the phone stays on its normal network.",
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            color = scheme.onErrorContainer,
+        )
     }
 }
 
@@ -601,16 +782,19 @@ private fun ErrorLine(message: String) {
 @Composable
 private fun GaitRing(
     phase: TunnelPhase,
+    live: Boolean,
+    accent: Color,
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
     val motionEnabled = rememberMotionEnabled()
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // How many segments are fully amber. It sweeps around the dial once on
-    // connect and drains on disconnect, so the ring records the transition
-    // instead of merely switching color.
-    val lit = remember { Animatable(if (phase == TunnelPhase.CONNECTED) 8f else 0f) }
+    // How many segments are fully lit. It sweeps around the dial once when the
+    // link lands and drains when it goes, so the ring records the transition
+    // instead of merely switching color. "Live" is the peer plane, not the
+    // tunnel: an off-tunnel link fills the same dial, in the warning colour.
+    val lit = remember { Animatable(if (live) 8f else 0f) }
 
     // While connecting, a two-segment comet orbits the dial. The head lives in
     // [0,8) and the tail is computed with a modulo distance, so the wrap never
@@ -624,8 +808,8 @@ private fun GaitRing(
     // The dial lands rather than merely lights up: a 6% overshoot on connect,
     // decaying to rest. Drawn as a layer transform, so it costs no layout.
     val dialScale = remember { Animatable(1f) }
-    LaunchedEffect(phase, motionEnabled) {
-        if (phase == TunnelPhase.CONNECTED && motionEnabled) {
+    LaunchedEffect(live, motionEnabled) {
+        if (live && motionEnabled) {
             dialScale.animateTo(1.06f, tween(180, easing = Motion.EmphasizedDecelerate))
             dialScale.animateTo(1f, Motion.pop())
         } else {
@@ -633,9 +817,9 @@ private fun GaitRing(
         }
     }
 
-    LaunchedEffect(phase, motionEnabled) {
-        when (phase) {
-            TunnelPhase.CONNECTING, TunnelPhase.RECONNECTING -> {
+    LaunchedEffect(phase, live, motionEnabled) {
+        when {
+            phase == TunnelPhase.CONNECTING || phase == TunnelPhase.RECONNECTING -> {
                 arrival.snapTo(0f)
                 lit.animateTo(0f, tween(Motion.Base, easing = Motion.EmphasizedAccelerate))
                 if (motionEnabled) {
@@ -649,7 +833,7 @@ private fun GaitRing(
                     lit.animateTo(2.4f, Motion.base())
                 }
             }
-            TunnelPhase.CONNECTED -> {
+            live -> {
                 head.snapTo(0f)
                 lit.animateTo(8f, Motion.settle())
                 if (motionEnabled) {
@@ -683,11 +867,11 @@ private fun GaitRing(
         // An active tunnel lights the plane under the dial. It is drawn from
         // state, not from a clock: connected means the wash is there, and
         // disconnecting removes it. Nothing pulses while the screen idles.
-        if (phase == TunnelPhase.CONNECTED) {
+        if (live) {
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        scheme.primary.copy(alpha = 0.13f),
+                        accent.copy(alpha = 0.13f),
                         Color.Transparent,
                     ),
                     center = center,
@@ -699,7 +883,7 @@ private fun GaitRing(
 
         if (halo > 0f) {
             drawCircle(
-                color = scheme.primary.copy(alpha = 0.16f * halo),
+                color = accent.copy(alpha = 0.16f * halo),
                 radius = radius + strokeWidth * (0.8f + halo),
                 style = Stroke(width = strokeWidth * 1.4f),
             )
@@ -720,7 +904,7 @@ private fun GaitRing(
             val color = if (fill <= 0f) {
                 scheme.outlineVariant.copy(alpha = 0.55f)
             } else {
-                scheme.primary.copy(alpha = 0.32f + 0.68f * fill)
+                accent.copy(alpha = 0.32f + 0.68f * fill)
             }
             drawArc(
                 color = color,
@@ -886,7 +1070,6 @@ private fun LiveStats(status: TunnelStatus, activeKey: AccessKey?) {
 
 @Composable
 private fun DevicesSection(
-    connected: Boolean,
     reconnecting: Boolean,
     onOpenSettings: () -> Unit,
     onBrowsePeer: (ClusterPeer) -> Unit,
@@ -895,11 +1078,14 @@ private fun DevicesSection(
     val peers by RelayManager.peers.collectAsStateWithLifecycle()
     val link by RelayManager.link.collectAsStateWithLifecycle()
     val onlineCount = remember(peers) { peers.count { !it.isSelf } }
+    // The relay link is the source of truth: it may ride the tunnel or the
+    // access key's own stream, so the tunnel phase cannot decide this.
+    val live = link == RelayLinkPhase.ONLINE
     Column(Modifier.animateContentSize(Motion.spatialFast())) {
         BenchSectionHeader(
             title = "Devices",
             trailing = when {
-                !connected -> null
+                !live -> null
                 link == RelayLinkPhase.ONLINE -> "$onlineCount online"
                 link == RelayLinkPhase.AUTH_FAILED -> "Key rejected"
                 link == RelayLinkPhase.UNREACHABLE -> "Relay unreachable"
@@ -908,7 +1094,7 @@ private fun DevicesSection(
             },
         )
         AnimatedContent(
-            targetState = connected,
+            targetState = live,
             transitionSpec = {
                 fadeIn(tween(Motion.Enter, easing = Motion.EmphasizedDecelerate))
                     .togetherWith(
@@ -928,10 +1114,11 @@ private fun DevicesSection(
                 )
             } else {
                 Text(
-                    if (reconnecting) {
-                        "Reconnecting. Devices return when the tunnel is back."
-                    } else {
-                        "Connect to see your other devices."
+                    when {
+                        reconnecting -> "Reconnecting. Devices return when the link is back."
+                        link == RelayLinkPhase.CONNECTING ->
+                            "Connecting to the relay. Devices appear when it is up."
+                        else -> "Connect to see your other devices."
                     },
                     fontSize = 14.sp,
                     lineHeight = 20.sp,

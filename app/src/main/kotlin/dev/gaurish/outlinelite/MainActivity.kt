@@ -178,6 +178,11 @@ class MainActivity : ComponentActivity() {
             )
         }
         enableEdgeToEdge()
+        // The relay monitor is independent of any service now: the link may be
+        // carried by the tunnel or by the access key's own stream, and the
+        // policy decides. Starting it here means the cluster appears on the
+        // home screen even when no VPN session was ever established.
+        RelayManager.start(applicationContext)
         handleSsIntent(intent)
         handlePairingIntent(intent)
 

@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -49,6 +50,7 @@ import dev.gaurish.outlinelite.R
 import dev.gaurish.outlinelite.data.DnsMode
 import dev.gaurish.outlinelite.data.KeyRepository
 import dev.gaurish.outlinelite.data.SplitTunnelRepository
+import dev.gaurish.outlinelite.data.TransferSettingsRepository
 import dev.gaurish.outlinelite.data.ThemeMode
 import dev.gaurish.outlinelite.tunnel.TunnelState
 import dev.gaurish.outlinelite.transfer.RelayManager
@@ -104,6 +106,8 @@ fun SettingsScreen(
         .collectAsStateWithLifecycle(initialValue = false)
     val mediaSync by KeyRepository.observeMediaSync(context)
         .collectAsStateWithLifecycle(initialValue = false)
+    val shareWithoutVpn by TransferSettingsRepository.observeShareWithoutVpn(context)
+        .collectAsStateWithLifecycle(initialValue = true)
 
     var showThemeDialog by remember { mutableStateOf(false) }
     var showDeviceNameDialog by remember { mutableStateOf(false) }
@@ -249,6 +253,14 @@ fun SettingsScreen(
                 showRelayDialog = true
             },
         )
+        SettingsRow(
+            title = stringResource(R.string.settings_share_without_vpn),
+            summary = stringResource(R.string.settings_share_without_vpn_desc),
+        ) {
+            GaurSwitch(shareWithoutVpn) { enabled ->
+                scope.launch { TransferSettingsRepository.setShareWithoutVpn(context, enabled) }
+            }
+        }
         SettingsRow(
             title = "Trusted devices",
             summary = "Decide which devices can send, browse, or open things here",

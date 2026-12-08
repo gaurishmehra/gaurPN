@@ -48,6 +48,13 @@
     <string name="share_relay_auth_failed">The relay rejected this cluster key. Check that every device uses the same key.</string>
     <string name="share_relay_unreachable">Could not reach the relay. Check the relay address and the VPN connection.</string>
     <string name="share_relay_connecting">Connecting to the relay. Devices will appear when it is up.</string>
+    <!-- The link no longer requires the tunnel, so the copy names the route
+         instead of assuming the VPN is the only way to reach the relay. -->
+    <string name="cluster_channel_name">Cluster link</string>
+    <string name="cluster_link_title">Sharing without the VPN</string>
+    <string name="cluster_link_body">Cluster devices can reach this phone through your server key.</string>
+    <string name="settings_share_without_vpn">Share without the VPN</string>
+    <string name="settings_share_without_vpn_desc">Keep cluster devices reachable while the VPN is off. Only the relay socket uses your server key; the rest of the phone keeps its normal network.</string>
     <string name="share_refresh_devices">Refresh devices</string>
     <string name="share_cancel">Cancel</string>
 

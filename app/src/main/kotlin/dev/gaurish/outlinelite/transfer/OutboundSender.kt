@@ -104,7 +104,7 @@ internal class OutboundSender(
                 return@launch
             }
             val (relayToken, peerCryptoKey) = Crypto.deriveSubKeys(token)
-            val relayHost = KeyRepository.getRelayAddress(appCtx).ifBlank { RelayManager.RELAY_HOST }
+            val relayHost = RelayEndpoint.host(appCtx)
             val files = uris.map { uri ->
                 val (name, size) = queryFileInfo(appCtx.contentResolver, uri)
                 OutgoingFile(uri, name, size)
@@ -558,7 +558,7 @@ internal class OutboundSender(
 
         val haveSet = have.toHashSet()
         val missing = (0 until digest.chunkCount).filter { it !in haveSet }
-        val relayHost = KeyRepository.getRelayAddress(context).ifBlank { RelayManager.RELAY_HOST }
+        val relayHost = RelayEndpoint.host(context)
         val notifId = NotificationIds.acquire(transferId, sending = true)
         val startTime = System.currentTimeMillis()
         val lastProgress = AtomicLong(0)

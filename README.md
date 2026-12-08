@@ -24,7 +24,7 @@ Your devices should talk to each other through a server you pay for. gaurPN keep
 
 ## Highlights
 
-- **One tunnel for everything.** The VPN, file transfers, clipboard, and notifications ride the same Shadowsocks connection. No mDNS, no LAN broadcasts, no extra ports.
+- **One encrypted hop for everything.** With the VPN on, transfers, clipboard, and notifications ride the same Shadowsocks connection. With it off, the relay socket alone still rides your access key's Shadowsocks stream, so shuffling a file to your laptop never asks you to route the whole phone. No mDNS, no LAN broadcasts, no extra ports.
 - **End-to-end encrypted.** Ephemeral ECDH (P-256), HKDF-SHA256, AES-256-GCM with per-chunk AAD. The relay stores bytes it cannot read.
 - **Sealed sender.** The relay routes by target and kind. It never learns who sent a file, what the file is named, or what is inside.
 - **Resumable.** Transfers are keyed by `HMAC(K_peer, sha256(file))`. Drop your connection mid-transfer and the retry uploads only the missing chunks. "Sent" appears after the receiver decrypted and saved the file, never before.
@@ -46,6 +46,22 @@ Your devices should talk to each other through a server you pay for. gaurPN keep
 - **`ss://` import**: SIP002 URIs, percent-encoded userinfo, IPv6 host brackets, legacy base64 strings, port bounds checking, from clipboard or deep link.
 - **Per-app split tunneling**: exclude banking apps, local streaming, games. Searchable installed-app list, stored in DataStore.
 - **IPv6-aware LAN bypass**: RFC 1918, link-local, and ULA ranges stay local while global IPv6 unicast stays tunneled. Reach printers, NAS, and TVs without disconnecting.
+
+### Sharing without the VPN
+
+- **The link is not the tunnel.** The cluster relay was always reached *through* Shadowsocks rather than *by* it. The same access key can open that one stream directly: `/ws` and the chunk endpoints are dialled to a loopback listener that carries them to the relay's loopback address on the VPS. Same cipher, same server authentication, same loopback-only relay — the TUN device and the routing of every other app are what is missing. Nothing new listens on the server.
+- **Two controls, two decisions, both directions.** *Connect gaurPN* brings the peer plane up with no tunnel at all; *Connect VPN* starts the tunnel, and sharing rides it. *Disconnect VPN* drops the tunnel and leaves sharing running on the direct route (the red "Sharing only" state); *Disconnect gaurPN* ends both. A VPN session always carries sharing, so a session started from the tile or at boot never comes up without it.
+- **Toggle in Settings → Share without the VPN**, on by default. Off means the peer plane exists only while the tunnel is up, which is the pre-v0.5 behaviour, and *Connect gaurPN* is hidden because there is no route for it.
+
+| State | Headline | What you can do |
+| --- | --- | --- |
+| Tunnel up | *Connected*, normal colours | Disconnect gaurPN (both) · Disconnect VPN (tunnel only) |
+| Link up, tunnel down | *Sharing only*, red | Disconnect gaurPN (both) · Connect VPN |
+| Nothing up | *Not connected* | Connect gaurPN (sharing only) · Connect VPN |
+| No sharing key | *Not connected* | Add server |
+- **The phone keeps its normal network.** Only the relay socket uses the access key. This is the point: sharing a file to your laptop should not cost you the phone's full throughput on cellular.
+- **Same guard rails.** The relay target still has to be a loopback, private, link-local, or TEST-NET address; the direct route hands the guard a `127.0.0.1` listener, so the check keeps its meaning. The cluster key still never crosses an unencrypted wire.
+- **A foreground service holds it**: `ClusterService` exists only while the off-tunnel link is active so Android cannot freeze the peer plane, and it stops itself the moment the policy says the link is gone or the tunnel has taken over.
 
 ### Sharing and sync
 

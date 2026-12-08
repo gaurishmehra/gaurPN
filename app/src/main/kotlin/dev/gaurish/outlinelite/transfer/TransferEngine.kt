@@ -123,7 +123,7 @@ internal class TransferEngine(
         val digest = ChunkTransport.FileDigest(fileHash, chunkHashes, chunkCount, fileSize)
         val missing = (0 until chunkCount).filter { it !in state.have }
         val fileKey = Crypto.deriveFileKey(peerCryptoKey, transferId)
-        val relayHost = KeyRepository.getRelayAddress(context).ifBlank { RelayManager.RELAY_HOST }
+        val relayHost = RelayEndpoint.host(context)
         val notifId = NotificationIds.acquire(transferId, sending = false)
         val self = coroutineContext[Job]
         val registration = registry.register(transferId) { self?.cancel() }
@@ -371,7 +371,7 @@ internal class TransferEngine(
             }.toString())
             return
         }
-        val relayHost = KeyRepository.getRelayAddress(context).ifBlank { RelayManager.RELAY_HOST }
+        val relayHost = RelayEndpoint.host(context)
         val pipeUrl = "http://$relayHost/pipe?transfer_id=$transferId&role=receiver"
         val request = Request.Builder()
             .url(pipeUrl)
@@ -679,7 +679,7 @@ internal class TransferEngine(
             ChunkTransport.downloadMissing(
                 context = context,
                 client = RelayConnection.client,
-                relayHost = KeyRepository.getRelayAddress(context).ifBlank { RelayManager.RELAY_HOST },
+                relayHost = RelayEndpoint.host(context),
                 relayToken = relayToken,
                 deviceId = deviceId,
                 peerKey = peerCryptoKey,

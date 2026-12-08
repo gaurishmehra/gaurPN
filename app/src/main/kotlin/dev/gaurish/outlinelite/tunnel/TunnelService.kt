@@ -546,7 +546,10 @@ class TunnelService : VpnService() {
             tunPfd?.let { fd -> runCatching { fd.close() } }
             tunPfd = null
         }
-        dev.gaurish.outlinelite.transfer.RelayManager.stop()
+        // The relay monitor is process-lifetime and re-reads the link policy
+        // on this phase change; killing it here would take sharing down with
+        // the tunnel even when "share without VPN" is on.
+        dev.gaurish.outlinelite.transfer.RelayManager.start(this)
     }
 
     private fun Throwable.logMessage(): String {

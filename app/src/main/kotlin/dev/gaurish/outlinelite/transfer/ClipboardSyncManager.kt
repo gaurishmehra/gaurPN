@@ -112,7 +112,7 @@ object ClipboardSyncManager {
         pollJob?.cancel()
         pollJob = null
         if (enabled) {
-            updateState(ClipboardSyncPhase.WAITING_FOR_VPN, "Waiting for the VPN connection")
+            updateState(ClipboardSyncPhase.WAITING_FOR_LINK, "Waiting for the relay link")
         } else {
             updateState(ClipboardSyncPhase.DISABLED, "Off")
         }
@@ -147,7 +147,7 @@ object ClipboardSyncManager {
         if (!relayConnected) {
             pollJob?.cancel()
             pollJob = null
-            updateState(ClipboardSyncPhase.WAITING_FOR_VPN, "Waiting for the VPN connection")
+            updateState(ClipboardSyncPhase.WAITING_FOR_LINK, "Waiting for the relay link")
             return
         }
         if (pollJob == null) {

@@ -184,5 +184,14 @@
         <receiver
             android:name=".transfer.RemoteMediaButtonReceiver"
             android:exported="false" />
+
+        <service
+            android:name=".transfer.ClusterService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the end-to-end encrypted cluster link alive while the VPN is off" />
+        </service>
     </application>
 </manifest>

@@ -4,8 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import dev.gaurish.outlinelite.data.KeyRepository
-import dev.gaurish.outlinelite.tunnel.TunnelPhase
-import dev.gaurish.outlinelite.tunnel.TunnelState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,6 +69,14 @@ internal object RelayConnection {
     /** Single-flight guard so two rapid connects cannot open two sockets. */
     private val connecting = AtomicBoolean(false)
 
+    /**
+     * Set by [RelayManager]'s link policy: whether a link should exist at all.
+     * Reconnects consult this instead of the VPN phase, so a dropped socket is
+     * retried on whichever route currently carries the relay.
+     */
+    @Volatile
+    var linkDesired: Boolean = false
+
     private val backoff = ReconnectBackoff()
     private var reconnectAttempts = 0
     private var reconnectJob: Job? = null
@@ -100,7 +106,7 @@ internal object RelayConnection {
                 listener.onConnecting(context)
                 val (relayToken, peerCryptoKey) = Crypto.deriveSubKeys(token)
                 val deviceName = KeyRepository.getDeviceName(context)
-                val relayHost = KeyRepository.getRelayAddress(context).ifBlank { RelayManager.RELAY_HOST }
+                val relayHost = RelayEndpoint.host(context)
                 if (!RelayHosts.isInTunnelHost(relayHost)) {
                     Log.w(TAG, "Refusing relay '$relayHost': host is not tunnel-only")
                     return@launch
@@ -159,7 +165,7 @@ internal object RelayConnection {
 
     /** Reconnects with the installed listener once the backoff delay elapses. */
     fun scheduleReconnect(context: Context) {
-        if (TunnelState.flow.value.phase != TunnelPhase.CONNECTED) return
+        if (!linkDesired) return
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             // Re-read the key: the user may have just fixed a rejected
@@ -172,7 +178,7 @@ internal object RelayConnection {
             // socket attempt actually starts.
             listener?.onConnecting(context)
             delay(backoff.delayFor(reconnectAttempts++))
-            if (TunnelState.flow.value.phase == TunnelPhase.CONNECTED && ws == null) {
+            if (linkDesired && ws == null) {
                 val currentListener = listener ?: return@launch
                 val currentToken = runCatching {
                     KeyRepository.getClusterToken(context)

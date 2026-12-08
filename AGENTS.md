@@ -12,6 +12,17 @@ gaurPN is a custom Android client for Outline/Shadowsocks with three cooperating
 
 `docs/FILE_SHARING.md` is the protocol reference. `README.md` is the user-facing overview. When behavior changes, update both.
 
+**Sharing has two routes.** Either inside the VPN tunnel, or — while the VPN is
+off — through the same access key's Shadowsocks stream to the same
+loopback-bound relay (`go/outlinev` `StartRelayForwarder`, owned on the Android
+side by `DirectRelay` and held alive by `ClusterService`). The transport is the
+same cipher and the same server; only the tun and the routing of other apps are
+absent, so do not describe the off-tunnel link as weaker and do not add a new
+listener to the relay for it. The home screen keeps two controls on purpose:
+*Connect/Disconnect gaurPN* drives the peer plane, *Connect/Disconnect VPN*
+drives the tunnel, and a connected tunnel always carries the peer plane
+(`ClusterLinkPolicy` is the single decision point).
+
 ## Environment facts
 
 - **Production VPS:** `ssh oracle-1`. This alias is the only sanctioned route to the server. Do not hardcode IPs or invent hostnames.
@@ -101,7 +112,7 @@ Keep these stable: the peers JSON schema, the clipboard socket message shape, an
 
 ## Security invariants
 
-- Relay binds `127.0.0.1` only. Clients reach it through the Shadowsocks tunnel; never expose it on a public interface.
+- Relay binds `127.0.0.1` only. Clients reach it through the Shadowsocks tunnel — the off-tunnel link reuses that same stream for the one relay socket; never expose it on a public interface.
 - The relay holds no keys. It sees ciphertext, transfer IDs, and routing metadata only. Do not add server-side decryption, content inspection, or plaintext logging.
 - Inner payloads stay end-to-end encrypted: ephemeral ECDH P-256, HKDF-SHA256, AES-256-GCM with index-bound nonces and per-chunk AAD.
 - Sanitize filenames, stage to `.part`, and resolve collisions without overwriting.
@@ -123,3 +134,8 @@ Keep these stable: the peers JSON schema, the clipboard socket message shape, an
 - Desktop clipboard image sync needs `wl-clipboard`/`xclip` (Linux), `pngpaste` (macOS), or PowerShell (Windows).
 - `$cache` in the repo root is a stray artifact and is gitignored. Leave it alone.
 - Do not run destructive git commands against uncommitted work; this tree frequently carries in-progress changes across all three surfaces.
+- Every `startForegroundService()` must reach `startForeground()`, including the
+  intent that only asks the service to stop. `ClusterService.sync` sends a stop
+  as a start with an action for exactly this reason: calling `stopService` on a
+  start that has not reached `onStartCommand` gets the process killed with
+  `ForegroundServiceDidNotStartInTimeException`.

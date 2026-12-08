@@ -26,6 +26,8 @@ object TransferSettingsRepository {
     private val CAMERA_QUALITY = stringPreferencesKey("camera_quality_v1")
     private val CAMERA_LENS = stringPreferencesKey("camera_lens_v1")
     private val CAMERA_AUTO_ACCEPT_TRUSTED = booleanPreferencesKey("camera_auto_accept_trusted_v1")
+    private val SHARE_WITHOUT_VPN = booleanPreferencesKey("share_without_vpn_v1")
+    private val CLUSTER_LINK_ENABLED = booleanPreferencesKey("cluster_link_enabled_v1")
 
     /** Whether files received over the cluster relay open automatically. Default: on. */
     fun observeAutoOpen(context: Context): Flow<Boolean> =
@@ -143,6 +145,38 @@ object TransferSettingsRepository {
 
     suspend fun setCameraAutoAcceptTrusted(context: Context, enabled: Boolean) {
         context.transferPrefsDataStore.edit { prefs -> prefs[CAMERA_AUTO_ACCEPT_TRUSTED] = enabled }
+    }
+
+    /**
+     * Whether the cluster keeps a relay link while the VPN is off. On by
+     * default: the link is carried by the same Shadowsocks encryption the
+     * tunnel uses, just for that one socket, so sharing does not require
+     * routing every other app through the server.
+     */
+    fun observeShareWithoutVpn(context: Context): Flow<Boolean> =
+        context.transferPrefsDataStore.data.map { it[SHARE_WITHOUT_VPN] ?: true }
+
+    suspend fun getShareWithoutVpn(context: Context): Boolean =
+        context.transferPrefsDataStore.data.first()[SHARE_WITHOUT_VPN] ?: true
+
+    suspend fun setShareWithoutVpn(context: Context, enabled: Boolean) {
+        context.transferPrefsDataStore.edit { prefs -> prefs[SHARE_WITHOUT_VPN] = enabled }
+    }
+
+    /**
+     * Whether the peer plane exists at all. Separate from
+     * [observeShareWithoutVpn], which only decides whether the link is allowed
+     * to run while the tunnel is down: "Disconnect" on the home screen turns
+     * the link off without changing how it would be carried.
+     */
+    fun observeClusterLinkEnabled(context: Context): Flow<Boolean> =
+        context.transferPrefsDataStore.data.map { it[CLUSTER_LINK_ENABLED] ?: true }
+
+    suspend fun getClusterLinkEnabled(context: Context): Boolean =
+        context.transferPrefsDataStore.data.first()[CLUSTER_LINK_ENABLED] ?: true
+
+    suspend fun setClusterLinkEnabled(context: Context, enabled: Boolean) {
+        context.transferPrefsDataStore.edit { prefs -> prefs[CLUSTER_LINK_ENABLED] = enabled }
     }
 
     /** Wire word for the default camera quality tier. */

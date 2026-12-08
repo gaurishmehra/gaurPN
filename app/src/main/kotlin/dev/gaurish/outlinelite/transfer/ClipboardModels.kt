@@ -20,7 +20,7 @@ data class ClipboardSnapshot(
 enum class ClipboardSyncPhase {
     DISABLED,
     WAITING_FOR_PERMISSION,
-    WAITING_FOR_VPN,
+    WAITING_FOR_LINK,
     ACTIVE,
     ERROR,
 }

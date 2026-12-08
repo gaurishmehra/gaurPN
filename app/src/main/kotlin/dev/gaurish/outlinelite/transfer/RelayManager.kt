@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -108,6 +109,10 @@ object RelayManager {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
+
+    /** Which route the current socket rides; drives the reconnect decision. */
+    @Volatile
+    private var linkOwner: ClusterLinkPolicy.Owner = ClusterLinkPolicy.Owner.NONE
 
     @Volatile
     private var deviceId: String = ""
@@ -286,19 +291,86 @@ object RelayManager {
             }
             deviceId = KeyRepository.getOrCreateDeviceId(appCtx)
             Log.i(TAG, "Relay identity: $deviceId")
-            TunnelState.flow.collect { status ->
-                if (status.phase == TunnelPhase.CONNECTED) {
-                    val token = KeyRepository.getClusterToken(appCtx)
-                    if (token.isNotBlank()) {
-                        connectRelay(appCtx, token)
-                    } else {
-                        disconnectRelay()
-                    }
+            // The link outlives the tunnel. With "share without VPN" on, the
+            // relay is reached through the access key's Shadowsocks stream
+            // instead of the tun, so the peer plane stays up while the phone
+            // routes everything else normally.
+            combine(
+                TunnelState.flow,
+                TransferSettingsRepository.observeShareWithoutVpn(appCtx),
+                TransferSettingsRepository.observeClusterLinkEnabled(appCtx),
+            ) { status, shareOffTunnel, linkEnabled -> Triple(status, shareOffTunnel, linkEnabled) }
+                .catch { Log.w(TAG, "Link policy stream failed: ${it.message}") }
+                .collect { (status, shareOffTunnel, linkEnabled) ->
+                    applyLinkPolicy(
+                        appCtx,
+                        tunnelConnected = status.phase == TunnelPhase.CONNECTED,
+                        shareWithoutVpn = shareOffTunnel,
+                        linkEnabled = linkEnabled,
+                    )
+                }
+        }
+    }
+
+    /**
+     * The one place that decides whether a relay link exists and what carries
+     * it. Everything below reads the outcome: [RelayConnection.linkDesired]
+     * for reconnects, the forwarder for the direct route, and the service for
+     * process lifetime.
+     */
+    private suspend fun applyLinkPolicy(
+        context: Context,
+        tunnelConnected: Boolean,
+        shareWithoutVpn: Boolean,
+        linkEnabled: Boolean,
+    ) {
+        val token = KeyRepository.getClusterToken(context)
+        val hasAccessKey = KeyRepository.activeKey(context) != null
+        val owner = ClusterLinkPolicy.owner(
+            tunnelConnected = tunnelConnected,
+            linkEnabled = linkEnabled,
+            shareWithoutVpn = shareWithoutVpn,
+            hasToken = token.isNotBlank(),
+            hasAccessKey = hasAccessKey,
+        )
+        Log.i(
+            TAG,
+            "Link policy: owner=$owner tunnel=$tunnelConnected link=$linkEnabled " +
+                "offTunnel=$shareWithoutVpn token=${token.isNotBlank()} key=$hasAccessKey",
+        )
+        RelayConnection.linkDesired = owner != ClusterLinkPolicy.Owner.NONE
+
+        if (owner != linkOwner) {
+            // The route changed under a live socket: a tunnel connection is
+            // unreachable once the tun goes away, and vice versa.
+            Log.i(TAG, "Relay link owner ${linkOwner} -> $owner")
+            linkOwner = owner
+            RelayConnection.close()
+        }
+
+        when (owner) {
+            ClusterLinkPolicy.Owner.TUNNEL -> {
+                DirectRelay.stop()
+                connectRelay(context, token)
+            }
+
+            ClusterLinkPolicy.Owner.DIRECT -> {
+                val address = DirectRelay.ensure(context)
+                if (address != null) {
+                    connectRelay(context, token)
                 } else {
+                    Log.w(TAG, "No direct route to the relay; dropping the link")
                     disconnectRelay()
                 }
             }
+
+            ClusterLinkPolicy.Owner.NONE -> {
+                DirectRelay.stop()
+                disconnectRelay()
+                cancelTransfers()
+            }
         }
+        ClusterService.sync(context, owner == ClusterLinkPolicy.Owner.DIRECT)
     }
 
     private fun connectRelay(context: Context, token: String) {
@@ -357,7 +429,7 @@ object RelayManager {
     fun refreshDevices(context: Context) {
         val appCtx = context.applicationContext
         scope.launch {
-            if (TunnelState.flow.value.phase != TunnelPhase.CONNECTED) return@launch
+            if (!RelayConnection.linkDesired) return@launch
 
             val token = KeyRepository.getClusterToken(appCtx)
             if (token.isBlank()) return@launch
@@ -381,11 +453,15 @@ object RelayManager {
         val appCtx = context.applicationContext
         scope.launch {
             val token = KeyRepository.getClusterToken(appCtx)
+            // A rotated key or a new relay address invalidates the forwarder
+            // too: it dialled the old target through the old cipher.
+            DirectRelay.stop()
+            linkOwner = ClusterLinkPolicy.Owner.NONE
             if (token.isBlank()) {
                 disconnectRelay()
             } else {
-                // Force a fresh handshake so a rotated key or a new relay
-                // address takes effect instead of riding the old socket.
+                // Force a fresh handshake so the change takes effect instead
+                // of riding the old socket.
                 RelayConnection.close()
                 RelayConnection.scheduleReconnect(appCtx)
             }
@@ -400,13 +476,15 @@ object RelayManager {
 
     private fun peerListRequest(): String = JSONObject().put("type", "list_peers").toString()
 
-    fun stop() {
-        monitorJob?.cancel()
-        monitorJob = null
+    /**
+     * Drops in-flight work when the link ends. The monitor itself outlives any
+     * single route: it is started once per process and only the socket, the
+     * forwarder and the service follow the policy.
+     */
+    private fun cancelTransfers() {
         outboundSender.cancelActive()
         transferRegistry.cancelAll()
         _transferState.value = TransferState.Idle
-        disconnectRelay()
     }
 
     private fun disconnectRelay() {
