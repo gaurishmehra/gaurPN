@@ -3,7 +3,6 @@ package dev.gaurish.outlinelite.tunnel
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -15,7 +14,6 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -27,7 +25,6 @@ import dev.gaurish.outlinelite.data.KeyRepository
 import dev.gaurish.outlinelite.data.SplitTunnelRepository
 import dev.gaurish.outlinelite.outlinev.Outlinev
 import dev.gaurish.outlinelite.outlinev.Protector
-import dev.gaurish.outlinelite.tile.QsTileService
 import dev.gaurish.outlinelite.transfer.NotificationChannels
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -686,6 +683,7 @@ class TunnelService : VpnService() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setGroup("gaur_state")
             .setContentIntent(contentIntent)
             .addAction(0, getString(R.string.action_disconnect), stopIntent)
 
@@ -747,11 +745,9 @@ class TunnelService : VpnService() {
 
         /** Push the current state to the QS tile. */
         fun notifyExternal(context: Context) {
-            runCatching {
-                TileService.requestListeningState(
-                    context, ComponentName(context, QsTileService::class.java)
-                )
-            }
+            // Both tiles reflect this: the sharing tile's subtitle depends on
+            // the tunnel, and the VPN tile is the tunnel.
+            dev.gaurish.outlinelite.tile.TileRefresh.request(context)
         }
 
         fun stop(context: Context) {

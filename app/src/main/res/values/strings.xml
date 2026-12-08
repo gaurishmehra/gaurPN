@@ -51,8 +51,17 @@
     <!-- The link no longer requires the tunnel, so the copy names the route
          instead of assuming the VPN is the only way to reach the relay. -->
     <string name="cluster_channel_name">Cluster link</string>
-    <string name="cluster_link_title">Sharing without the VPN</string>
-    <string name="cluster_link_body">Cluster devices can reach this phone through your server key.</string>
+    <string name="cluster_link_title">gaurPN link</string>
+    <string name="cluster_link_body">Devices can reach this phone</string>
+    <!-- Quick Settings subtitles. Two tiles cover three states: the gaurPN
+         tile says whether devices are reachable, the VPN tile says whether
+         the tunnel is carrying them. -->
+    <string name="tile_state_off">Off</string>
+    <string name="tile_state_sharing_only">Sharing only</string>
+    <string name="tile_state_through_vpn">Through VPN</string>
+    <string name="tile_state_connecting">Connecting</string>
+    <string name="tile_state_key_rejected">Key rejected</string>
+    <string name="tile_state_unreachable">Relay unreachable</string>
     <string name="settings_share_without_vpn">Share without the VPN</string>
     <string name="settings_share_without_vpn_desc">Keep cluster devices reachable while the VPN is off. Only the relay socket uses your server key; the rest of the phone keeps its normal network.</string>
     <string name="share_refresh_devices">Refresh devices</string>

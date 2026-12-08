@@ -54,7 +54,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -87,6 +86,7 @@ import dev.gaurish.outlinelite.data.TransferHistoryEntry
 import dev.gaurish.outlinelite.data.TransferHistoryRepository
 import dev.gaurish.outlinelite.data.TransferSettingsRepository
 import dev.gaurish.outlinelite.transfer.ClusterLinkPolicy
+import dev.gaurish.outlinelite.transfer.LinkSwitch
 import dev.gaurish.outlinelite.transfer.ClusterPeer
 import dev.gaurish.outlinelite.transfer.RelayLinkPhase
 import dev.gaurish.outlinelite.transfer.RelayManager
@@ -357,7 +357,6 @@ private fun ConnectionPanel(
 ) {
     val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val link by RelayManager.link.collectAsStateWithLifecycle()
     val offTunnelAllowed by TransferSettingsRepository.observeShareWithoutVpn(context)
         .collectAsStateWithLifecycle(initialValue = true)
@@ -463,12 +462,12 @@ private fun ConnectionPanel(
             onConnectSharing = {
                 // Sharing on its own: arm the link and leave the tunnel alone,
                 // so the direct route carries it.
-                scope.launch { TransferSettingsRepository.setClusterLinkEnabled(context, true) }
+                LinkSwitch.set(context, true)
             },
             onConnectToggle = {
                 // Connect implies sharing: the link switch is re-armed before
                 // the tunnel starts, so a session never comes up without it.
-                scope.launch { TransferSettingsRepository.setClusterLinkEnabled(context, true) }
+                LinkSwitch.set(context, true)
                 onConnectToggle()
             },
             onDisconnectVpn = {
@@ -479,7 +478,7 @@ private fun ConnectionPanel(
             onDisconnectAll = {
                 // Stop the link first, then the tunnel: the other order would
                 // let a still-live tunnel re-arm sharing on its way out.
-                scope.launch { TransferSettingsRepository.setClusterLinkEnabled(context, false) }
+                LinkSwitch.set(context, false)
                 TunnelService.stop(context)
             },
             onAddServer = onAddServer,

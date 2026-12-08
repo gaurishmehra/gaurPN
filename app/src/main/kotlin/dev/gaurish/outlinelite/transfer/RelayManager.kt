@@ -22,6 +22,7 @@ import dev.gaurish.outlinelite.data.TransferHistoryEntry
 import dev.gaurish.outlinelite.data.TransferHistoryRepository
 import dev.gaurish.outlinelite.data.TransferSettingsRepository
 import dev.gaurish.outlinelite.data.TrustedDeviceRepository
+import dev.gaurish.outlinelite.tile.TileRefresh
 import dev.gaurish.outlinelite.tunnel.TunnelPhase
 import dev.gaurish.outlinelite.tunnel.TunnelState
 import kotlin.coroutines.coroutineContext
@@ -370,11 +371,16 @@ object RelayManager {
                 cancelTransfers()
             }
         }
-        ClusterService.sync(context, owner == ClusterLinkPolicy.Owner.DIRECT)
+        // Hold the process for as long as a link exists, not only while the
+        // direct route is the one carrying it: when the tunnel drops in the
+        // background, Android refuses a new foreground service, and the link
+        // would die with it. Already-up is also the state the handover needs.
+        ClusterService.sync(context, owner != ClusterLinkPolicy.Owner.NONE)
     }
 
     private fun connectRelay(context: Context, token: String) {
         _link.value = RelayLinkPhase.CONNECTING
+        TileRefresh.request(context)
         RelayConnection.connect(context, token, deviceId, object : RelayConnection.Listener {
             override fun onConnecting(context: Context) {
                 _link.value = RelayLinkPhase.CONNECTING
@@ -387,6 +393,7 @@ object RelayManager {
                 peerCryptoKey: ByteArray,
             ) {
                 _link.value = RelayLinkPhase.ONLINE
+                TileRefresh.request(context)
                 requestPeerList(socket)
                 ClipboardSyncManager.onRelayConnected(context)
                 MediaSessionBridge.onRelayConnected(context)
@@ -411,6 +418,7 @@ object RelayManager {
                 _peers.value = emptyList()
                 stopStatusPublisher()
                 ClipboardSyncManager.onRelayDisconnected()
+                TileRefresh.request(context)
             }
 
             override fun onFailure(context: Context, httpCode: Int?) {
@@ -422,6 +430,7 @@ object RelayManager {
                 _peers.value = emptyList()
                 stopStatusPublisher()
                 ClipboardSyncManager.onRelayDisconnected()
+                TileRefresh.request(context)
             }
         })
     }

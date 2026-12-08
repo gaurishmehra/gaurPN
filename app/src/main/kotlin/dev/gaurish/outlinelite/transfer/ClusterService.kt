@@ -90,6 +90,9 @@ class ClusterService : Service() {
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            // Grouped with the tunnel notification so a phone that is both
+            // connected and sharing shows one group, not two strangers.
+            .setGroup(STATE_GROUP)
             .setContentIntent(contentIntent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             builder.setChannelId(CHANNEL)
@@ -111,6 +114,7 @@ class ClusterService : Service() {
         private const val TAG = "ClusterService"
         private const val CHANNEL = "cluster_link"
         private const val NOTIFICATION_ID = 0x6A3
+        private const val STATE_GROUP = "gaur_state"
         private const val ACTION_START = "dev.gaurish.outlinelite.action.START_CLUSTER"
         private const val ACTION_STOP = "dev.gaurish.outlinelite.action.STOP_CLUSTER"
 

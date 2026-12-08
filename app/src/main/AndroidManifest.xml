@@ -117,11 +117,25 @@
             </intent-filter>
         </service>
 
+        <!-- One tile per decision: sharing (gaurPN) and the tunnel (VPN).
+             Quick Settings gives a tile two visual states, and the phone has
+             three, so the subtitle carries the rest. -->
         <service
             android:name=".tile.QsTileService"
             android:exported="true"
+            android:icon="@drawable/ic_share"
+            android:label="gaurPN"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".tile.VpnTileService"
+            android:exported="true"
             android:icon="@drawable/ic_key"
-            android:label="@string/app_name"
+            android:label="VPN"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
