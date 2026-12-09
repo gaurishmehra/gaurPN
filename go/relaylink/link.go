@@ -125,7 +125,11 @@ func (l *Link) Close() {
 // The tunnel path protects its sockets to keep its own traffic out of the TUN;
 // without a TUN there is nothing to bypass, so the plain dialer is correct.
 func newDialer(proxy Proxy) (transport.StreamDialer, error) {
-	d := &net.Dialer{Timeout: dialTimeout}
+	// KeepAlive is off on purpose. Go's default would put a keepalive probe on
+	// this socket every 15 s, which on cellular is standing radio traffic for a
+	// link that is otherwise idle; the relay's own pings already keep the
+	// mapping alive and prove the peer is there.
+	d := &net.Dialer{Timeout: dialTimeout, KeepAlive: -1}
 	proxyAddr, err := resolveAddress(d, proxy.Host, proxy.Port)
 	if err != nil {
 		return nil, err
@@ -185,11 +189,9 @@ func (l *Link) serve(ctx context.Context) {
 
 func (l *Link) handle(ctx context.Context, local net.Conn) {
 	if tcp, ok := local.(*net.TCPConn); ok {
+		// This half is loopback: it cannot die quietly, so it gets no
+		// keepalive timer. Only the encrypted socket faces a network.
 		_ = tcp.SetNoDelay(true)
-		// The relay socket can sit idle between pings; keepalive is what tells
-		// a dead carrier from a quiet one.
-		_ = tcp.SetKeepAlive(true)
-		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
 	}
 	l.mu.Lock()
 	if l.stopped {

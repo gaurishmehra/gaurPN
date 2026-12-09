@@ -58,7 +58,13 @@ internal object RelayConnection {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // infinite for WS and streaming
         .writeTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        // No client-side ping timer. Liveness is the relay's job (it pings
+        // every peer and drops silent ones), and the case a ping used to catch
+        // here — the carrier changing under a live-looking socket — is now an
+        // event: RelayManager rebuilds the link from the system's default
+        // network callback. An idle link therefore costs no wakeups on this
+        // side: no timer fires until traffic actually arrives.
+        .pingInterval(0, TimeUnit.MILLISECONDS)
         .build()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

@@ -666,9 +666,9 @@ func TestDaemonSessionDetectsHalfOpenAndReconnects(t *testing.T) {
 	f := newFakeRelay(t)
 	relayToken, peerKey := DeriveSubKeys(f.Token)
 
-	oldRead, oldPing := daemonReadTimeout, daemonPingEvery
-	daemonReadTimeout, daemonPingEvery = 400*time.Millisecond, 100*time.Millisecond
-	defer func() { daemonReadTimeout, daemonPingEvery = oldRead, oldPing }()
+	oldRead := daemonReadTimeout
+	daemonReadTimeout = 400 * time.Millisecond
+	defer func() { daemonReadTimeout = oldRead }()
 
 	dir := t.TempDir()
 	cfg := Config{
@@ -727,49 +727,6 @@ func TestDaemonSessionDetectsHalfOpenAndReconnects(t *testing.T) {
 
 // TestPingLoopClosesConnOnWriteFailure pins the second detection mechanism:
 // when a ping write fails, the ping loop must close the connection — that is
-// what unblocks a read loop parked in ReadMessage — and then exit instead of
-// returning silently.
-func TestPingLoopClosesConnOnWriteFailure(t *testing.T) {
-	f := newFakeRelay(t)
-	relayToken, _ := DeriveSubKeys(f.Token)
-	cfg := Config{RelayAddr: f.URL, DeviceID: "desktop-1", Name: "Desktop"}
-
-	oldPing := daemonPingEvery
-	daemonPingEvery = 20 * time.Millisecond
-	defer func() { daemonPingEvery = oldPing }()
-
-	conn, err := connectWS(cfg, relayToken)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer conn.Close()
-	client := &wsClient{conn: conn}
-
-	// Kill the TCP connection from the server side without a WS close
-	// frame: subsequent ping writes fail.
-	waitFor(t, 5*time.Second, func() bool { return f.hasPeer(cfg.DeviceID) })
-	f.killConn(cfg.DeviceID)
-
-	stop := make(chan struct{})
-	exited := make(chan struct{})
-	go func() { pingLoop(client, stop); close(exited) }()
-	select {
-	case <-exited:
-	case <-time.After(5 * time.Second):
-		t.Fatal("ping loop did not exit after its write failed")
-	}
-
-	// The read loop is unblocked because the conn was closed. Frames the
-	// relay broadcast before the kill may still be buffered, so read until
-	// the closed connection reports the failure.
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	for {
-		if _, _, err := client.ReadMessage(); err != nil {
-			break
-		}
-	}
-}
-
 // --- REL-4: v3 resume ---
 
 // TestSendV3UploadsOnlyMissingChunks pre-stages all but the last chunk on the

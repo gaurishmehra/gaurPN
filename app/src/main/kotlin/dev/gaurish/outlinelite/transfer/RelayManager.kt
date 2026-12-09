@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.BatteryManager
 import android.util.Base64
@@ -110,6 +112,15 @@ object RelayManager {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
+
+    /**
+     * Watches the system's default network so a carrier change is an event
+     * rather than a timer. The link used to find out by missing a ping; with
+     * no client ping there is nothing to miss, and a socket that outlived its
+     * network would sit there looking online.
+     */
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var currentNetwork: Network? = null
 
     /** Which route the current socket rides; drives the reconnect decision. */
     @Volatile
@@ -266,6 +277,7 @@ object RelayManager {
         if (monitorJob != null) return
 
         val appCtx = context.applicationContext
+        watchDefaultNetwork(appCtx)
 
         monitorJob = scope.launch {
             // Request toggles are cached here so the WS thread never blocks
@@ -376,6 +388,43 @@ object RelayManager {
         // background, Android refuses a new foreground service, and the link
         // would die with it. Already-up is also the state the handover needs.
         ClusterService.sync(context, owner != ClusterLinkPolicy.Owner.NONE)
+    }
+
+    private fun watchDefaultNetwork(context: Context) {
+        if (networkCallback != null) return
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val previous = currentNetwork
+                currentNetwork = network
+                // Registration delivers the current network immediately; only a
+                // genuine change (or a return after a loss) is worth a rebuild.
+                if (previous != null && previous != network) rebuild(context, "network switched")
+            }
+
+            override fun onLost(network: Network) {
+                if (currentNetwork != network) return
+                currentNetwork = null
+                rebuild(context, "network lost")
+            }
+        }
+        runCatching { manager.registerDefaultNetworkCallback(callback) }
+            .onSuccess {
+                networkCallback = callback
+                currentNetwork = manager.activeNetwork
+            }
+            .onFailure { Log.w(TAG, "Default-network watch unavailable: ${it.message}") }
+    }
+
+    /**
+     * Drops the socket and lets the policy reconnect. This is what replaces the
+     * client ping: event-driven, so an idle link still costs nothing.
+     */
+    private fun rebuild(context: Context, reason: String) {
+        if (!RelayConnection.linkDesired) return
+        Log.i(TAG, "Relay link rebuild: $reason")
+        RelayConnection.close()
+        RelayConnection.scheduleReconnect(context)
     }
 
     private fun connectRelay(context: Context, token: String) {

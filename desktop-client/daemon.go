@@ -94,12 +94,7 @@ type transferRun struct {
 // it a half-open connection (the relay host vanished without a close frame)
 // blocks ReadMessage forever while the ping writes keep succeeding into the
 // void. Package var so tests can shrink the window.
-var daemonReadTimeout = 60 * time.Second
-
-// daemonPingEvery is the heartbeat interval. The relay answers every ping
-// with a pong, which resets the read deadline on a healthy but otherwise
-// idle link. Package var so tests can shrink the interval.
-var daemonPingEvery = 20 * time.Second
+var daemonReadTimeout = 90 * time.Second
 
 // daemonSession carries the daemon state that survives relay reconnects: the
 // peer cache, transfer bookkeeping, and the MPRIS plumbing.
@@ -204,10 +199,6 @@ func (s *daemonSession) runOnce() bool {
 
 	log.Printf("[DAEMON] Connected to in-tunnel relay at %s. Standing by for incoming transfers...", cfg.RelayAddr)
 
-	// Heartbeat ping loop
-	stopPing := make(chan struct{})
-	go pingLoop(client, stopPing)
-
 	// Clipboard sync lives for the duration of this relay connection.
 	clipCtx, clipCancel := context.WithCancel(context.Background())
 	if cfg.Clipboard {
@@ -223,14 +214,18 @@ func (s *daemonSession) runOnce() bool {
 		}
 	}
 
-	// Message loop. The deadline bounds every ReadMessage so a link that
-	// stops delivering anything — half-open, relay hung — is detected
-	// instead of blocking the daemon forever.
+	// Message loop. The deadline bounds every ReadMessage so a link that stops
+	// delivering anything — half-open, relay hung — is detected instead of
+	// blocking the daemon forever.
+	//
+	// Nothing here is a heartbeat: the relay pings every peer itself, and a
+	// pong resets this deadline. Passing a deadline is not a timer that fires
+	// while data flows, so an idle daemon burns no CPU and sends no traffic of
+	// its own.
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(daemonReadTimeout))
 		_, msgBytes, err := client.ReadMessage()
 		if err != nil {
-			close(stopPing)
 			clipCancel()
 			s.sender.Set(nil, nil)
 			s.broadcaster.Set(nil, nil)
@@ -407,25 +402,4 @@ func (s *daemonSession) warnStatusOnce(deviceID string, err error) {
 	s.statusWarned[deviceID] = true
 	s.statusWarnOrder = append(s.statusWarnOrder, deviceID)
 	log.Printf("[STATUS] Ignoring malformed status from %s: %v", singleLineDisplayName(deviceID), err)
-}
-
-// pingLoop sends the heartbeat ping every daemonPingEvery. On a write failure
-// it closes the connection: gorilla's Conn.Close is safe from any goroutine,
-// and the close unblocks the read loop, which drives the normal teardown and
-// reconnect path. Returning without closing would strand the daemon on a
-// dead link whose reads never fail.
-func pingLoop(client *wsClient, stop chan struct{}) {
-	ticker := time.NewTicker(daemonPingEvery)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			if err := client.WriteJSON(map[string]string{"type": "ping"}); err != nil {
-				_ = client.Close()
-				return
-			}
-		case <-stop:
-			return
-		}
-	}
 }
