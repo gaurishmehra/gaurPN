@@ -49,9 +49,16 @@ func (c *wsClient) Close() error {
 }
 
 func connectWS(cfg Config, token string) (*websocket.Conn, error) {
+	// The relay address is resolved per attempt, not per process: the route
+	// changes when the VPN comes or goes, and "always on" means the daemon
+	// follows it without anyone touching a switch.
+	addr, err := ensureRelayAddr(cfg)
+	if err != nil {
+		return nil, err
+	}
 	u := url.URL{
 		Scheme: "ws",
-		Host:   cfg.RelayAddr,
+		Host:   addr,
 		Path:   "/ws",
 	}
 	q := u.Query()

@@ -164,7 +164,7 @@ func runList(cfg Config, asJSON bool) error {
 				return nil
 			}
 
-			fmt.Println("\nONLINE CLUSTER DEVICES (IN-TUNNEL)")
+			fmt.Println("\nONLINE CLUSTER DEVICES")
 			fmt.Println("────────────────────────────────────────────────────────────────────────")
 			fmt.Printf("%-24s %-28s %-12s\n", "DEVICE ID", "NAME", "STATUS")
 			fmt.Println("────────────────────────────────────────────────────────────────────────")

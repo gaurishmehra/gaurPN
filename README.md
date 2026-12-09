@@ -132,7 +132,7 @@ Your devices should talk to each other through a server you pay for. gaurPN keep
 ┌───────────────────────────────────────────────────┴───────────────────────────────────────────────────┐
 │  Desktop Client (gaur-share on Linux / macOS / Windows)                                               │
 │    ├── gaur-share daemon: Runs background receiver, notifies via desktop alerts                      │
-│    ├── gaur-share list: Discovers active tunnel cluster peers                                         │
+│    ├── gaur-share list: Discovers active cluster peers, tunnel or access-key route                     │
 │    └── gaur-share send <target> <file>...: Ephemeral key exchange + AES-256-GCM chunked stream        │
 └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -332,6 +332,13 @@ Create `~/.config/gaur-share/config.json`:
 }
 ```
 Place your cluster token in `~/.config/gaur-share/cluster.key` or export `GAURPN_CLUSTER_TOKEN="your-secret-token"`.
+
+Add the `ss://` access key to the same file (`"access_key": "ss://…"`, mode
+600) and the daemon reaches the relay with **no VPN**, through that key's own
+Shadowsocks stream — the same cipher and server, one socket instead of the
+whole device. `"relay_link": "auto"` (the default) prefers the tunnel when it
+answers and falls back to the key otherwise, so a running daemon *is* sharing:
+there is no second switch to find.
 
 Start the background receiver daemon:
 ```bash

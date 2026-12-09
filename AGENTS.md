@@ -39,6 +39,7 @@ app/                     Android app (Kotlin, Compose M3, DataStore)
     ui/                  Home, settings, split tunnel, cluster sharing
     tile/, boot/         Quick Settings tile, boot receiver
 go/outlinev/             Go JNI wrapper around outline-go-tun2socks
+go/relaylink/            Shadowsocks-carried loopback link to the relay
 server/relay/            gaur-relay daemon
 desktop-client/          gaur-share CLI
 docs/FILE_SHARING.md     Wire protocol and deployment details
@@ -87,7 +88,11 @@ go build -ldflags "-s -w" -o gaur-share .
 install -m 0755 gaur-share ~/.local/bin/gaur-share
 ```
 
-Quickshell runs it from `~/.local/bin/gaur-share` when the VPN is active. Restart the shell or the daemon after replacing the binary.
+Quickshell runs it from `~/.local/bin/gaur-share` for as long as the shell
+runs, not only while the VPN is up: the daemon carries the relay link itself
+(`-relay-link=auto`), so "daemon running" is the same thing as "sharing on",
+and the VPN stays the only switch. Restart the daemon after replacing the
+binary — the running process keeps the old inode.
 
 ## Quickshell constraints (non-negotiable)
 
@@ -103,7 +108,7 @@ Integration points, all outside this repo:
 
 | Path | Role |
 | --- | --- |
-| `~/.config/quickshell/panels/DashboardPanel.qml` | Spawns `gaur-share -clipboard-source=socket daemon` while VPN is active |
+| `~/.config/quickshell/panels/DashboardPanel.qml` | Spawns `gaur-share -clipboard-source=socket daemon` for the shell's lifetime; sets `Theme.clusterActive` from it |
 | `~/.config/quickshell/services/ClipboardSync.qml` | Watches cliphist, writes NDJSON `{kind, mime, data}` to the socket |
 | `~/.config/quickshell/dashboard/pages/SharePage.qml` | Watches `~/.cache/gaur-share/peers.json` |
 | `~/.config/quickshell/scripts/share_picker.py` | Reads peers and invokes `gaur-share send -open` |

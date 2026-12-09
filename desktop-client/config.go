@@ -27,6 +27,15 @@ type Config struct {
 	OnlyTrusted     bool
 	Notifications   bool
 
+	// AccessKey is the ss:// key the off-tunnel relay link dials through. It
+	// is read from config.json or GAURPN_ACCESS_KEY, never from a flag: a
+	// secret on the command line lands in shell history.
+	AccessKey string
+	// RelayLink is auto, tunnel, or direct. Auto prefers the tunnel and falls
+	// back to the access key, which is what makes sharing survive the VPN
+	// being off without a second switch in the UI.
+	RelayLink string
+
 	// RequestMeta is set only by the send subprocess spawned for a pull
 	// request. It carries the grant the requester expects echoed in the
 	// sealed offer. It is never read from config.json.
@@ -135,6 +144,42 @@ func loadSettingsFromConfig() (string, string) {
 		}
 	}
 	return name, relay
+}
+
+// loadLinkSettings reads the off-tunnel route settings. The access key is kept
+// out of the shared config struct's zero value so a missing key is
+// distinguishable from an empty one.
+func loadLinkSettings() (accessKey, relayLink string) {
+	relayLink = "auto"
+	if v := strings.TrimSpace(os.Getenv("GAURPN_ACCESS_KEY")); v != "" {
+		accessKey = v
+	}
+	path := defaultConfigFile()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return accessKey, relayLink
+	}
+	var conf struct {
+		AccessKey    string `json:"access_key"`
+		SSKey        string `json:"ss_key"`
+		AccessKeyURL string `json:"access_key_url"`
+		RelayLink    string `json:"relay_link"`
+	}
+	if err := json.Unmarshal(data, &conf); err != nil {
+		return accessKey, relayLink
+	}
+	if accessKey == "" {
+		for _, candidate := range []string{conf.AccessKey, conf.SSKey, conf.AccessKeyURL} {
+			if strings.TrimSpace(candidate) != "" {
+				accessKey = strings.TrimSpace(candidate)
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(conf.RelayLink) != "" {
+		relayLink = strings.TrimSpace(conf.RelayLink)
+	}
+	return accessKey, relayLink
 }
 
 func loadToken(path string) (string, error) {

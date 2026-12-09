@@ -45,6 +45,9 @@ func main() {
 	flag.BoolVar(&noOpen, "no-open", false, "Disable opening received files automatically")
 	flag.BoolVar(&cfg.OnlyTrusted, "only-trusted", loadOnlyTrustedFromConfig(), "Reject offers from devices not in the trust list")
 	flag.BoolVar(&cfg.Notifications, "notifications", true, "Display notifications mirrored from other devices")
+	defaultAccessKey, defaultRelayLink := loadLinkSettings()
+	cfg.AccessKey = defaultAccessKey
+	flag.StringVar(&cfg.RelayLink, "relay-link", defaultRelayLink, "How to reach the relay: auto, tunnel, or direct")
 	flag.Parse()
 
 	cfg.AutoOpen = !noOpen

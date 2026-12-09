@@ -177,8 +177,16 @@ addr, err := outlinev.StartRelayForwarder(accessKeyJSON, "198.51.100.1:9876")
   so a session started from the QS tile or at boot never comes up without
   sharing. "Connect gaurPN" is hidden when *Share without the VPN* is off,
   because there is then no route for it to take.
+- **Desktop.** `desktop-client` uses the same shared package
+  (`go/relaylink`, via a local `replace`) so the two clients cannot drift on
+  the target guard or the cipher wiring. The daemon resolves its route per
+  connection attempt: `auto` prefers the tunnel and falls back to the access
+  key, which is why a running daemon is the same thing as "sharing on" and the
+  desktop needs no second switch. Quickshell starts it for the shell's
+  lifetime and sets `Theme.clusterActive` from it; clipboard sync, the Share
+  page and notification forwarding all read that flag, not the VPN state.
 - **What it is not.** It is not a LAN mode: there is still no discovery, no
-  broadcast, and no direct device-to-device path. The phone talks to the VPS
+  broadcast, and no direct device-to-device path. Each device talks to the VPS
   and to nothing else.
 
 ---
@@ -244,15 +252,30 @@ The companion client is a single binary: `gaur-share`.
   Place `gaur-share.exe` in `C:\Program Files\gaur-share\` and add it to your `PATH`.
 
 ### Step 2: Configure Environment or Config File
-Create `~/.config/gaur-share/config.json`:
+Create `~/.config/gaur-share/config.json` (mode `0600`; `cluster_token` may
+instead live in `cluster.key` or `GAURPN_CLUSTER_TOKEN`):
 ```json
 {
   "device_name": "Gaurish-Laptop",
   "relay_address": "198.51.100.1:9876",
   "cluster_token": "YOUR_PRE_SHARED_SECRET_TOKEN",
+  "access_key": "ss://YOUR_ACCESS_KEY",
+  "relay_link": "auto",
   "download_dir": "~/Downloads/gaur-inbox"
 }
 ```
+
+`access_key` is the same `ss://` key the VPN client uses. It is what lets the
+desktop reach the relay while its own VPN is off (see 1c); the key is read from
+this file or `GAURPN_ACCESS_KEY`, never from a flag, because a secret on a
+command line lands in shell history. `relay_link` is `auto` (default),
+`tunnel`, or `direct`:
+
+| `relay_link` | Behaviour |
+| --- | --- |
+| `auto` | Probe the relay address; use the tunnel if it answers, otherwise open the access-key link. Survives the VPN going up or down without any switch. |
+| `tunnel` | Always dial the relay address and rely on the OS route into the VPN. |
+| `direct` | Always carry the link through the access key, even when the tunnel is up. |
 
 ### Step 3: Usage
 
@@ -269,12 +292,16 @@ gaur-share list
 ```
 *Output:*
 ```text
-ONLINE DEVICES (IN-TUNNEL)
+ONLINE CLUSTER DEVICES
 ────────────────────────────────────────────────────────────
-ID                    DEVICE NAME       STATUS      LAST SEEN
-phone-a81f3b          Pixel 8           online      just now
-laptop-92c10e         Gaurish-Laptop    online (you)just now
+DEVICE ID                NAME                         STATUS
+android-f3dd4a01         Lilly                        online
+lilac-76eef038           Lilac                        online (this device)
 ```
+
+One-shot commands resolve the route per attempt, so `list`, `send`, and the
+daemon all work with the VPN off: `gaur-share -relay-link=direct list` forces
+the access-key route and prints it (`[LINK] Relay via the access key: …`).
 
 #### 3. Send a File to Phone
 ```bash
