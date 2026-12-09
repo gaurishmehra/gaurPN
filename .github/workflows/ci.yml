@@ -26,6 +26,22 @@ jobs:
       - run: go vet ./...
       - run: go test -race -count=1 ./...
 
+  relaylink:
+    name: relaylink (go test -race)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: go/relaylink
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: true
+          cache-dependency-path: go/relaylink/go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
   desktop:
     name: desktop (go test -race)
     runs-on: ubuntu-latest
@@ -57,7 +73,10 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - uses: android-actions/setup-android@v3
+      # v3 installs the `tools` package, which the SDK repository no longer
+      # carries, so it fails before any of our steps run. v4 handles the
+      # cmdline-tools layout.
+      - uses: android-actions/setup-android@v4
 
       - uses: actions/setup-go@v5
         with:
@@ -83,7 +102,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/tun2socks.aar
-          key: aar-${{ steps.week.outputs.wk }}-${{ hashFiles('go/outlinev/**') }}
+          key: aar-${{ steps.week.outputs.wk }}-${{ hashFiles('go/outlinev/**', 'go/relaylink/**') }}
 
       - name: build tun2socks.aar
         if: steps.aar.outputs.cache-hit != 'true'
