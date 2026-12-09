@@ -45,6 +45,9 @@
     <string name="share_waiting_for_vpn">Connecting to VPN. Devices will appear as soon as the relay connects.</string>
     <string name="share_vpn_reconnecting">Waiting for the VPN to reconnect. Devices will appear when the tunnel is back.</string>
     <string name="share_no_devices">No other cluster devices are online yet.</string>
+    <string name="share_sharing_off">Sharing is off on this phone. Turn it on to reach your other devices.</string>
+    <string name="share_off_tunnel_unavailable">Turn on Share without the VPN in Settings, or connect the VPN, to reach your devices.</string>
+    <string name="share_connect_sharing">Connect gaurPN</string>
     <string name="share_relay_auth_failed">The relay rejected this cluster key. Check that every device uses the same key.</string>
     <string name="share_relay_unreachable">Could not reach the relay. Check the relay address and the VPN connection.</string>
     <string name="share_relay_connecting">Connecting to the relay. Devices will appear when it is up.</string>

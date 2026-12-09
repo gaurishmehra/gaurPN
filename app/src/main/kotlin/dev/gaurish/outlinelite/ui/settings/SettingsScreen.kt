@@ -53,6 +53,7 @@ import dev.gaurish.outlinelite.data.SplitTunnelRepository
 import dev.gaurish.outlinelite.data.TransferSettingsRepository
 import dev.gaurish.outlinelite.data.ThemeMode
 import dev.gaurish.outlinelite.tunnel.TunnelState
+import dev.gaurish.outlinelite.transfer.RelayLinkPhase
 import dev.gaurish.outlinelite.transfer.RelayManager
 import dev.gaurish.outlinelite.ui.LanAccessRow
 import dev.gaurish.outlinelite.ui.rememberHaptics
@@ -108,6 +109,7 @@ fun SettingsScreen(
         .collectAsStateWithLifecycle(initialValue = false)
     val shareWithoutVpn by TransferSettingsRepository.observeShareWithoutVpn(context)
         .collectAsStateWithLifecycle(initialValue = true)
+    val relayLink by RelayManager.link.collectAsStateWithLifecycle()
 
     var showThemeDialog by remember { mutableStateOf(false) }
     var showDeviceNameDialog by remember { mutableStateOf(false) }
@@ -283,30 +285,33 @@ fun SettingsScreen(
         SectionLabel("Sync")
         SettingsRow(
             title = "Clipboard sync",
-            summary = if (clipboardSync) {
-                "On. Text and images sync across your devices."
-            } else {
-                "Off. Copy on one device, paste on another."
+            summary = when {
+                !clipboardSync -> "Off. Copy on one device, paste on another."
+                relayLink != RelayLinkPhase.ONLINE ->
+                    "Paused. Nothing syncs until the gaurPN link is back."
+                else -> "On. Text and images sync across your devices."
             },
             onClick = onOpenClipboardSync,
             trailing = { Chevron() },
         )
         SettingsRow(
             title = "Notifications",
-            summary = if (notificationSync) {
-                "On. Notifications appear on every device."
-            } else {
-                "Off. Notifications are not shared."
+            summary = when {
+                !notificationSync -> "Off. Notifications are not shared."
+                relayLink != RelayLinkPhase.ONLINE ->
+                    "Paused. Nothing is mirrored until the gaurPN link is back."
+                else -> "On. Notifications appear on every device."
             },
             onClick = onOpenNotifications,
             trailing = { Chevron() },
         )
         SettingsRow(
             title = "Media controls",
-            summary = if (mediaSync) {
-                "On. Playback controls are shared."
-            } else {
-                "Off. Other devices cannot control playback."
+            summary = when {
+                !mediaSync -> "Off. Other devices cannot control playback."
+                relayLink != RelayLinkPhase.ONLINE ->
+                    "Paused. No device can reach this one until the link is back."
+                else -> "On. Playback controls are shared."
             },
             onClick = onOpenMedia,
             trailing = { Chevron() },

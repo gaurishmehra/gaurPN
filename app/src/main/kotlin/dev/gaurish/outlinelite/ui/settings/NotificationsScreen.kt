@@ -25,6 +25,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.gaurish.outlinelite.data.KeyRepository
 import dev.gaurish.outlinelite.transfer.MIRROR_CHANNEL_ID
 import dev.gaurish.outlinelite.transfer.NotificationMirrorManager
+import dev.gaurish.outlinelite.transfer.RelayLinkPhase
+import dev.gaurish.outlinelite.transfer.RelayManager
 import kotlinx.coroutines.launch
 
 /**
@@ -38,6 +40,7 @@ fun NotificationsScreen(onBack: () -> Unit) {
 
     val notificationSync by KeyRepository.observeNotificationSync(context)
         .collectAsStateWithLifecycle(initialValue = false)
+    val link by RelayManager.link.collectAsStateWithLifecycle()
     var notificationAccess by remember {
         mutableStateOf(
             NotificationManagerCompat.getEnabledListenerPackages(context)
@@ -64,6 +67,10 @@ fun NotificationsScreen(onBack: () -> Unit) {
             summary = when {
                 !notificationSync -> "Off. Notifications are not shared."
                 !notificationAccess -> "Grant notification access to start mirroring"
+                // Mirroring drops what it cannot send. Say so here rather than
+                // letting it look healthy and quietly lose notifications.
+                link != RelayLinkPhase.ONLINE ->
+                    "Paused. Nothing can be sent until the gaurPN link is back."
                 else -> "On. Notifications appear on every device."
             },
         ) {

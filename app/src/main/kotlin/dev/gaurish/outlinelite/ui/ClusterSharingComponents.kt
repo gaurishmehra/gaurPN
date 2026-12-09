@@ -74,11 +74,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.gaurish.outlinelite.R
 import dev.gaurish.outlinelite.data.KeyRepository
+import dev.gaurish.outlinelite.data.TransferSettingsRepository
 import dev.gaurish.outlinelite.data.TrustedDeviceRepository
 import dev.gaurish.outlinelite.transfer.CameraSessionPhase
 import dev.gaurish.outlinelite.transfer.CameraSessionState
 import dev.gaurish.outlinelite.transfer.ClusterPeer
 import dev.gaurish.outlinelite.transfer.RelayLinkPhase
+import dev.gaurish.outlinelite.transfer.LinkSwitch
 import dev.gaurish.outlinelite.transfer.RelayManager
 import dev.gaurish.outlinelite.transfer.TransferState
 import dev.gaurish.outlinelite.tunnel.TunnelPhase
@@ -386,6 +388,10 @@ fun ShareTargetDialog(
     val trustedDevices by TrustedDeviceRepository.observe(context)
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val tunnelStatus by TunnelState.flow.collectAsStateWithLifecycle()
+    val linkEnabled by TransferSettingsRepository.observeClusterLinkEnabled(context)
+        .collectAsStateWithLifecycle(initialValue = true)
+    val offTunnelAllowed by TransferSettingsRepository.observeShareWithoutVpn(context)
+        .collectAsStateWithLifecycle(initialValue = true)
     val otherPeers = remember(peers) { peers.filter { !it.isSelf } }
     val offlineTrusted = remember(trustedDevices, otherPeers) {
         trustedDevices.filter { device -> otherPeers.none { it.id == device.id } }
@@ -400,12 +406,17 @@ fun ShareTargetDialog(
         link == RelayLinkPhase.AUTH_FAILED -> R.string.share_relay_auth_failed
         link == RelayLinkPhase.UNREACHABLE -> R.string.share_relay_unreachable
         link == RelayLinkPhase.CONNECTING -> R.string.share_relay_connecting
+        // Sharing is its own switch now, so "connect the VPN" is only the right
+        // advice when the off-tunnel route is unavailable or already trying.
+        link == RelayLinkPhase.DISABLED && !linkEnabled -> R.string.share_sharing_off
         link == RelayLinkPhase.DISABLED && tunnelStatus.phase == TunnelPhase.CONNECTING ->
             R.string.share_waiting_for_vpn
         link == RelayLinkPhase.DISABLED && tunnelStatus.phase == TunnelPhase.RECONNECTING ->
             R.string.share_vpn_reconnecting
         link == RelayLinkPhase.DISABLED && tunnelStatus.phase == TunnelPhase.STOPPING ->
             R.string.share_vpn_stopping
+        link == RelayLinkPhase.DISABLED && !offTunnelAllowed ->
+            R.string.share_off_tunnel_unavailable
         link == RelayLinkPhase.DISABLED -> R.string.share_connect_vpn
         else -> R.string.share_no_devices
     }
@@ -553,6 +564,15 @@ fun ShareTargetDialog(
                 link == RelayLinkPhase.ONLINE && otherPeers.isEmpty() && token.isNotBlank() -> {
                     Button(onClick = { RelayManager.refreshDevices(context) }) {
                         Text(stringResource(R.string.share_refresh_devices))
+                    }
+                }
+                // The switch, not the tunnel, is what turns this on.
+                link == RelayLinkPhase.DISABLED && !linkEnabled -> {
+                    Button(onClick = {
+                        LinkSwitch.set(context, true)
+                        onDismiss()
+                    }) {
+                        Text(stringResource(R.string.share_connect_sharing))
                     }
                 }
                 link == RelayLinkPhase.CONNECTING -> {
