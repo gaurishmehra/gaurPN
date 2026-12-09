@@ -15,6 +15,13 @@ require (
 	golang.org/x/sys v0.13.0 // indirect
 )
 
+// gomobile bind refuses to run unless golang.org/x/mobile is in this module's
+// graph, even though nothing here imports it: the tool needs to resolve its
+// own runtime against the module being bound. `go mod tidy` cannot see that
+// and drops the requirement, which is what broke the AAR build in CI. Keep
+// this line; go.sum carries its hashes for the same reason.
+require golang.org/x/mobile v0.0.0-20230906132913-2077a3224571 // indirect
+
 // Use the vendored copy in third_party for build reproducibility.
 replace github.com/Jigsaw-Code/outline-go-tun2socks => ../../third_party/outline-go-tun2socks
 
