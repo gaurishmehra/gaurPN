@@ -188,6 +188,230 @@ addr, err := outlinev.StartRelayForwarder(accessKeyJSON, "198.51.100.1:9876")
 - **What it is not.** It is not a LAN mode: there is still no discovery, no
   broadcast, and no direct device-to-device path. Each device talks to the VPS
   and to nothing else.
+- **Every HTTP dial goes through the resolved route — the camera pipe
+  included.** The camera's receiver GET used to dial `cfg.RelayAddr` directly,
+  which is only reachable inside the VPN tunnel. With the VPN off the desktop
+  reaches the relay through the access key's forwarder on loopback, so the GET
+  never arrived: the phone accepted, the camera started, and the desktop sat on
+  "Waiting to accept" forever because the relay could never pair the two sides.
+  `camPipeURL` now uses the same resolved authority as the chunk transport.
+  Verified: through the running forwarder, an HTTP request to the relay's
+  `/pipe` returns the relay's own 401 for a bad token — the path reaches the
+  relay, which it never did before.
+- **The link carries HTTP too, not only the socket.** Every chunk endpoint
+  (`/chunk`, `/chunk/status`, `/transfer`) resolves its authority through the
+  same route logic as the WebSocket. Off-tunnel that authority is the link's
+  loopback address. This is not a detail: dialling the configured relay
+  address directly works only while the VPN carries it, so a VPN-less desktop
+  could open the link, register, accept a transfer, and then time out on the
+  first chunk. A loopback relay address (a fixture, or the tunnel's own local
+  proxy) is dialled as-is and skips route selection, because the link exists to
+  reach an address that is not routable.
+
+#### Keeping the link up
+
+The relay keeps one connection per device id, so a client's worst enemy is a
+second connection claiming to be it. Three rules follow, and breaking any of
+them shows up as a link that "drops all the time".
+
+- **One socket at a time.** A connect attempt that is still handshaking owns
+  the slot. Replacing it opens a second registration, and the relay answers two
+  registrations for one id by evicting the first: a reconnect loop, not a
+  recovery. On Android the handshake window is 20 s (`HANDSHAKE_GRACE_MS`); past
+  that the socket is treated as abandoned and replaced.
+- **A liveness probe the client can observe.** The Android control socket pings
+  every 15 s and OkHttp fails the socket when the pong misses. The relay's own
+  ping only proves the client can reach the relay; when a flow dies silently
+  (cell to Wi-Fi handover, carrier NAT rebind, the tunnel torn down under a live
+  socket) the server's FIN lands on a path that no longer exists and neither end
+  gets a close callback. Without a client-side probe the socket object stays
+  valid and `send` keeps buffering while nothing moves.
+- **A convergence backstop that parks when the link is healthy.** The
+  supervisor suspends on a liveness flow and only wakes once the socket is down,
+  so being connected costs no timer. It used to poll every 15 s regardless,
+  which is four wakeups a minute all night to learn nothing. It is a backstop,
+  not the recovery path: a normal close already schedules its own retry, and a
+  forced Wi-Fi drop recovered with zero supervisor attempts (measured).
+- **A terminal callback from a replaced socket must reconcile, not vanish.**
+  OkHttp applies a `close()` marked during the handshake only after the open
+  callback, so a dial abandoned mid-race still opens, and its `onOpen` used to
+  resurrect the link flags for a socket the manager had already discarded —
+  while the identity guard then dropped its close callback silently. The phone
+  painted itself "Online · 2 devices" with no socket at the relay, and nothing
+  recovered it: the supervisor parks on the liveness flow, which a resurrected
+  flag never releases. This is the zombie that made every tunnel toggle look
+  like a random drop. Now a stale socket's open, close and failure callbacks
+  all release the dial slot (only if they own it) and re-apply the supervisor's
+  own rule, so a closed-while-dialing race converges onto a fresh socket instead
+  of a corpse.
+- **A dead tunnel path must not pin the link to the tunnel.** The system
+  reports a VPN CONNECTED while its upstream is a black hole (a carrier NAT
+  rebind under a sustained camera burst was the live case: seven healthy
+  ping/pongs, then silence), so "tunnel connected" alone cannot pick the route.
+  A network-level failure of a tunnel-mode socket (no HTTP answer at all — an
+  HTTP code, even 401, proves the relay was reached) marks the tunnel path dead
+  for five minutes: the link policy hands the socket to the direct route, the
+  tunnel is asked to rebuild its engine (`ACTION_HEAL`, the same bounce a
+  network change triggers), and one probe is scheduled at the cooldown's end —
+  a single-shot chain that only exists after a real failure. The mark only
+  means something while the tunnel is up: a phase leaving CONNECTED (a user
+  stop, a bounce) clears it, because the next engine starts with a fresh
+  upstream and a still-dead path re-marks within one failed dial.
+  `ClusterLinkPolicy` stays the single decision point; the dead flag is an
+  input, not a bypass.
+  A genuine network change resets the backoff, because a new path is a new
+  opportunity rather than another failure on the old one.
+- **Media commands are fire-and-forget, and used to be discarded.**
+  `gaur-share media <device> <play|pause|play_pause|next|previous|stop|seek <ms>|volume <0..1>>`
+  sends the same sealed `media_command` the desktop's MPRIS bridge sends. The
+  verb is the only one that writes and closes in the same tick, and a bare
+  `Close` on a socket with unread inbound data puts a RST on the wire, so the
+  relay never saw the frame: the CLI printed "Sent", the phone logged nothing,
+  and the mailbox stayed empty. The call site now drains before closing.
+  Verified: `volume 0.9` moved the phone's STREAM_MUSIC speaker level from 2 to
+  13 of 15, then back to 3.
+  A session's `close()` is deliberately *not* a drain: the camera streams while
+  its WebSocket pump reads, and a second `ReadMessage` on a gorilla connection
+  is a data race (it tripped `-race` in the camera tests before that was clear).
+  Only callers that own the sole reader drain.
+- **Volume is device-level, not transport-level.** It used to sit behind the
+  lookup that returns when no media session exists, so a phone with nothing
+  playing ignored a volume command. Handled before that lookup now.
+- **Fire-and-forget writers must drain before closing.** Text shares join that
+  list: `send-text` wrote one frame and closed in the same tick. Verified: five
+  shares in a row all reached the phone. `media` and `notify`
+  write one sealed frame and finish; a bare `Close` in the same tick can put a
+  RST on the wire when inbound data is still unread, and the relay never
+  consumes the frame. Notifications worked by luck, depending on whether the
+  peer-list broadcast happened to be sitting unread. Both drain now. Verified:
+  five notifications in a row all arrived, and `volume 0.5` landed at level 7
+  of 15, exactly half.
+- **A disabled receiver says so, once.** `handleCommand` returns immediately
+  when media sync is off, and a media command has no reply channel, so the
+  desktop cannot tell. It now logs one line per process, and one per command
+  when there is no session to control.
+- **A target that stops answering queues too.** Resolution runs against the
+  relay's peer list, and that list can still show a device whose network has
+  just died: the relay only drops a peer after its pings fail. The legacy send
+  path then waits for an accept that never comes and fails, which loses the
+  transfer in exactly the case queueing exists for. A failed attempt now falls
+  back to the queued path, so the file is staged and delivered when the device
+  returns. Verified end to end: cut the phone's network, `send` printed "Lilly
+  stopped answering; queueing the rest", the mailbox grew, and restoring the
+  network delivered a byte-identical file with no user action.
+  The fallback must restore the sender's stable id first: the legacy path
+  rewrites `DeviceID` to a throwaway `send-<pid>`, and offering under that id
+  gets the offer rejected as an untrusted sender *after* the mailbox has
+  drained, which loses the file silently.
+- **An offline target queues automatically.** `send <device-id>` resolves the
+  target against the relay's live peer list; when the id is not present, the
+  target is offline, and the send falls back to the queued path instead of
+  failing. The relay stages the ciphertext, holds the sealed offer in the
+  mailbox, and the device collects it on its next join (`Mailbox.Drain` removes
+  an entry only after the write succeeds, so delivery is at-least-once and the
+  receiver dedupes by `msg_id`). A *name* cannot be queued, because the mailbox
+  is keyed by id, so `send "Lilly"` still needs the device online.
+- **The tunnel survives a process death, and respects a deliberate stop.**
+  Android revokes a VPN when its process dies and rebinds the service with
+  `SERVICE_INTERFACE` *without* re-delivering the start intent, so
+  `onStartCommand` never runs and a recovery hooked there never fires. Measured
+  before the fix: crash with the tunnel up left the VPN disconnected with the
+  service record present and no app log at all.
+  Two things changed. `onBind` now runs the recovery when the system rebinds
+  with nothing set up, and the tunnel's intent is persisted as
+  `tunnel_wanted` (set on connect, cleared by a deliberate stop), so the
+  notification-listener rebind — the one service Android always restarts — can
+  resume the tunnel when it was wanted and leave it alone when it was not.
+  Verified both ways: crash with the tunnel up logged `Tunnel was wanted before
+  the process died; reconnecting` and was connected again in about half a
+  second; crash after pressing Disconnect produced no attempt at all.
+- **The ongoing notification carries live link state.** It reads
+  `Online · 2 devices` or `Online · 2 devices · 1 drop`, and
+  `Reconnecting · 3 drops so far` while it is down. The counters move on a
+  phase change only, never on a timer, and the notification is the one surface
+  a user sees without opening the app. Before this it always said the same
+  sentence, so a phone that had been dropping all evening looked exactly like a
+  healthy one. Verified on device with `dumpsys notification --noredact`: the
+  text followed a forced Wi-Fi drop and recovery without a relaunch.
+  It deliberately carries no uptime. The notification repaints only on a phase
+  change, so "up 14m" would be true for a moment and then sit there lying for
+  hours; devices and drops only move on events, so they stay correct between
+  repaints.
+- **A short call must not inherit an infinite read.** The Android client keeps
+  one OkHttp instance per traffic shape, on purpose: `socketClient` for the
+  control WebSocket (unbounded read, 15 s liveness ping, which is where its
+  liveness comes from), `LiveConnection` for the camera pipe (unbounded read,
+  one long request), and `RelayConnection.chunkClient` for chunk uploads and
+  downloads, which are short calls bounded at 30 s per read and 60 s per call.
+  Chunk traffic on either long-lived client would hang forever against a relay
+  that accepted the connection and then went quiet, and the retry loop around
+  the call would never run. `ChunkClientTimeoutTest` pins the shape. An earlier
+  shared client had no remaining users once all three moved off it and was
+  deleted rather than left behind.
+- **Keepalives must re-arm the read deadline.** The relay pings every peer
+  every 30 s. The desktop daemon bounds each read at 90 s so a half-open link is
+  caught, and a gorilla read deadline is absolute, so the ping handler has to
+  push it forward. It did not, and the daemon dropped a healthy idle link every
+  90 seconds: measured as interruptions spaced 93 seconds apart, three of them
+  in a five-minute idle window. With the handler in place the same window is
+  silent. A client in this codebase that sets a read deadline on a long-lived
+  socket must arm a ping or pong handler with it.
+- **Two browse views, and they can disagree.** `Download/`, `DCIM/`,
+  `Pictures/` and the other named roots are the MediaStore view: they list what
+  the media scanner has indexed. `Storage/` is the filesystem view and is
+  offered only with all-files access. A file written outside the scanner (an
+  `adb push`, some app's private temp file) can be missing from the named root
+  and present under `Storage/`; fetching it by the named path answers
+  `not_found`. Measured: a pushed 2 MB file was invisible to `Download/` until a
+  media scan, and fetchable through `Storage/Download/` immediately. A picker
+  that sees `not_found` should retry the same relative path under `Storage/`.
+- **Clipboard polling parks on the display, it does not sleep-poll.** Android
+  10+ has no clipboard-changed callback for a background app, so the phone has
+  to poll, and each poll needs the 1x1 focus overlay. The loop used to wake
+  every 3 s regardless and ask whether the display was on: 20 reads a minute,
+  all night, to be told no. It now watches `ACTION_SCREEN_ON`/`ACTION_SCREEN_OFF`
+  and suspends on a flow while the display is off, so the wakeups stop
+  entirely. Measured on the device: 20 reads in 60 s with the screen on, **0**
+  with it dozing.
+- **Abandoned staging is swept.** A failed receive keeps its hidden
+  `.part`/`.state` in Downloads so the sender can resume. Nothing removed them
+  once the sender gave up, so an abandoned transfer left its bytes there for
+  good: a 2 GiB transfer meant 2 GiB of invisible files. Once per process start,
+  and off the main thread, the app deletes staging files whose name matches the
+  exact staging shape and whose `lastModified` is older than seven days. That
+  pattern-only filter means a user's own dotfile is never touched, and the
+  modification time means a transfer still in flight cannot be swept. Verified
+  on the device: 8 staging files before, 6 after, two weeks old.
+- **The offer must expire before the data it points at.** A queued offer
+  refers to ciphertext staged for the receiver to fetch, so the mailbox window
+  (1 h by default) has to be shorter than the chunk window (24 h). The reverse
+  would hand a long-offline device an offer whose bytes were already evicted: a
+  delivery that cannot succeed and that reads at the far end as a transfer
+  failure. `TestMailboxTTLExpiresBeforeStagedChunks` asserts the ordering,
+  because the two are independent flags.
+- **The queue is observable.** `GET /mailbox?target=<device-id>` (authenticated
+  with the relay token) answers what the relay is holding for one device:
+  entry count, bytes, and when the oldest entry expires, plus the TTL window.
+  It is routing metadata only. The relay cannot open an envelope, so there is
+  nothing else it could reveal, and it never stored a sender id.
+  `gaur-share pending <device-id>` prints that answer, which is what makes
+  "queue it and check later" a workflow instead of a guess. The default mailbox
+  TTL is one hour.
+- **A short-lived sender must close gracefully.** A sender that writes a
+  sealed offer and exits immediately can lose it: closing a WebSocket that has
+  unread inbound data can put a RST on the wire, and a RST discards whatever
+  the relay had not consumed yet. The offer then vanishes with no error on
+  either side, while the sender prints success. `gaur-share send --to`,
+  `--all` and `--offline` send a close frame and read until the peer's close
+  arrives before dropping the connection.
+- **One daemon per desktop.** The daemon holds an exclusive lock
+  (`$XDG_RUNTIME_DIR/gaur-share/daemon.lock`, or
+  `~/.cache/gaur-share/daemon.lock`) for its lifetime. Two daemons share one
+  device id and trade the relay's slot forever. A second daemon parks on the
+  lock instead of exiting, because Quickshell reads whether its spawned child
+  is alive to decide `Theme.clusterActive`; exiting would report sharing off
+  while a daemon is answering the relay. When the holder stops, the parked one
+  takes over.
 
 ---
 
@@ -1122,14 +1346,25 @@ as `cam_control` and land in the same code path.
   path fills and the viewer watches seconds-old scenes. The encoder
   rate follows backpressure: a dropped frame steps it down 40%, a run
   of clean writes steps it back up toward the tier's ceiling, and the
-  relay's low-latency pipes stage only 256 KiB so backpressure arrives
-  in hundreds of milliseconds instead of after seconds of video.
+  relay's low-latency pipes stage only 64 KiB. That buffer is the
+  stream's latency floor, not a comfort: 256 KiB held 262 ms of video at
+  the 8 Mbps high tier and 600 ms at balanced, while 64 KiB is about two
+  1080p frames and still absorbs jitter.
 - **Capture latency:** the encoder is configured for low latency
-  (`KEY_LATENCY=1` on Android 11+), no B-frames, CBR, 2 s keyframes; the
-  capture AE range is pinned to the frame rate (with a log-once
-  unpinned fallback); and the relay connections set `TCP_NODELAY`. The
-  desktop player runs mpv `--untimed` with zero analyze/probe budgets so
-  frames render on arrival.
+  (`KEY_LATENCY=1` on Android 11+, `KEY_PRIORITY=0` for realtime
+  scheduling), no B-frames, CBR, 1 s keyframes; the capture AE range is
+  pinned to the frame rate (with a log-once unpinned fallback); and the
+  relay connections set `TCP_NODELAY`. A 1 s cadence rather than 2 s
+  halves the smear after a loss, because a dropped frame corrupts the
+  picture until the next IDR. The desktop player runs mpv `--untimed`
+  with zero analyze/probe budgets, a 64 KiB demuxer window, and no read
+  behind so frames render on arrival, and it keeps at most two frames
+  between the socket and the player.
+- **Live video has its own socket.** The camera POST runs on a separate
+  OkHttp client from the chunk transport. Sharing one pool multiplexed a
+  camera pipe and a multi-gigabyte upload onto a single TCP flow to the
+  relay, so one retransmit on the upload stalled every camera frame
+  behind it.
 
 ### Quality tiers
 
@@ -1156,3 +1391,133 @@ link. Audio, recording, and a phone-side viewer UI are future work.
   webcam (requires the `v4l2loopback` module).
 - Exit codes mirror `ask`: `0` clean end, `1` declined, `2` usage, `3` expired
   without accept, `4` transport/player failure, `130` interrupted.
+
+### Screenshots in both directions
+
+`gaur-share screenshot <device>` asks a phone for its latest capture. The
+desktop now serves the mirror: a trusted device can ask it for a screenshot.
+
+- **Wire.** The same sealed `request` envelope, `kind` `"screenshot"`, addressed
+  by `requester_id` like browse and fetch. It is dispatched before the generic
+  `sender_id` gate and gated on explicit trust inside the handler, the same
+  boundary browse, fetch and command use. A screenshot is the whole screen, so
+  a weaker gate would be wrong.
+- **Capture.** The first tool present in `PATH` wins, in this order: `grim`
+  (Wayland), `import` (X11, ImageMagick), `gnome-screenshot`, `spectacle`,
+  `scrot`. The result must carry the PNG signature and fit under 32 MiB, or the
+  request is declined `unsupported`. A capture tool that hangs on an
+  interactive prompt is killed after 8 s.
+- **Reply.** An ordinary sealed file offer named `screenshot-<timestamp>.png`,
+  so the picture inherits the end-to-end encryption, the chunked resume and the
+  offline mailbox from every other transfer. The relay never sees an image.
+- **Limits.** One capture per device per 2 s (`busy` past that), one reply per
+  request id, and the size, backend and requester go to the log while the image
+  never does.
+- **On the phone.** The per-desktop screen offers **Take a screenshot** above
+  the command list. The picture arrives as a normal incoming file.
+
+
+### Checking a machine (`gaur-share doctor`)
+
+Every failure in the desktop client is quiet by design: a token file with loose
+permissions still works, a missing capture tool only matters the first time
+somebody asks for a screenshot, and an allowlist typo reads as "no commands
+configured". `gaur-share doctor` walks the same code paths the features use and
+prints one line per check:
+
+- device id and name
+- the cluster token's path, byte size and mode (never its value), failing when
+  it is missing or empty and warning when it is group- or world-readable
+- the relay route, and an authenticated `/mailbox` call that proves the route,
+  the link and the token at once
+- the screen-capture backend it would use, without taking a picture
+- the command allowlist and the names it holds
+- whether a daemon currently holds the lock (a non-blocking probe; it never
+  waits, unlike the daemon's own takeover path)
+
+Exit code is non-zero when any check fails. `doctor` runs in a few seconds and
+sends nothing but the mailbox query.
+
+### The local web UI
+
+`gaur-share ui` serves one page on `127.0.0.1:9877` with `/api/peers`,
+`/api/browse` and `/api/fetch` behind it, and it is what Quickshell's Request
+button opens. Verified: `/` returns the app shell (12 KB), `/api/peers` returns
+live JSON.
+
+An unknown `/api/` path answers **404 with a JSON body**, not the HTML shell.
+Serving the page with a 200 handed a script a screenful of HTML where it
+expected JSON, so a typo surfaced as a parse error far from its cause.
+
+---
+
+## 20. Remote Commands (desktop)
+
+A trusted phone can ask a desktop to run one of a fixed set of programs. The
+phone never names a shell command: it asks for the desktop's allowlist, then
+asks for one entry by name. Nothing is interpolated and no request can name a
+program the config does not already name.
+
+### The allowlist
+
+`~/.config/gaur-share/commands.json`, mode `600`:
+
+```json
+{
+  "commands": [
+    {"name": "lock", "description": "Lock the screen", "argv": ["loginctl", "lock"]},
+    {"name": "mute", "description": "Mute the output", "argv": ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"]}
+  ]
+}
+```
+
+- `name` matches `^[a-z0-9][a-z0-9._-]{0,31}$`. Up to 64 entries.
+- `argv` is exec'd directly, never through a shell, so quotes, `$(...)`, and
+  pipes in an argument are literal text.
+- `timeout_s` defaults to 10 and is capped at 120. On expiry the whole process
+  group is killed, so a script's children do not outlive the request.
+- `allow_args` is off by default. When set, the caller may append up to 8
+  arguments of at most 512 bytes each, and they arrive as separate `argv`
+  entries.
+- `gaur-share commands` lists the file; `gaur-share commands --check` validates
+  it and exits non-zero on any problem.
+
+### Protocol
+
+One sealed kind, `command`, with an `op` field. It is addressed by
+`requester_id` like browse and fetch, so it is dispatched before the generic
+`sender_id` gate and carries its own trust check.
+
+| Field | Meaning |
+| --- | --- |
+| `request_id` | `req-` plus 16 lowercase hex, the reply key |
+| `requester_id` | the replying device, also the trust id unless `origin_id` is set |
+| `origin_id` | the device the user was actually driving, when this phone relays |
+| `requester_name` | display only |
+| `target_id` | must be the desktop's own id |
+| `op` | `list` or `run` |
+| `name` | required for `run` |
+| `args` | optional, only honoured when the entry sets `allow_args` |
+| `ts` | request time |
+
+The reply is sealed kind `command_result` with `request_id`, `op`, `status`,
+`ts`, and then either `commands` (for `list`) or `name`, `exit_code`, `output`,
+`error` (for `run`). `status` is one of `ok`, `denied`, `unknown`,
+`unsupported`, `rate_limited`, `timeout`, `failed`.
+
+### Limits and what is refused
+
+- Only a trusted device may ask, regardless of the only-trusted toggle, the
+  same rule as browse, fetch, ask, and open.
+- A duplicate `request_id` is dropped; the first delivery is already being
+  served.
+- One run per device per 2 s, and at most 2 concurrent runs cluster-wide, so a
+  flood cannot fork-bomb the host.
+- Output is capped at 8 KiB and keeps the tail, because the end of a script's
+  output is where the verdict is. Output is **never** written to the desktop
+  log: a script that prints a token must not put it in a journal. The log line
+  carries the name, the requester, the status, and the exit code only.
+- A listing reply carries names and descriptions, never `argv`: arguments can
+  contain paths the caller has no business knowing.
+- Exit codes: the work is done by the desktop, so the CLI reports the script's
+  own code in `exit_code`, not a client error.

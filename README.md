@@ -28,7 +28,7 @@ Your devices should talk to each other through a server you pay for. gaurPN keep
 - **End-to-end encrypted.** Ephemeral ECDH (P-256), HKDF-SHA256, AES-256-GCM with per-chunk AAD. The relay stores bytes it cannot read.
 - **Sealed sender.** The relay routes by target and kind. It never learns who sent a file, what the file is named, or what is inside.
 - **Resumable.** Transfers are keyed by `HMAC(K_peer, sha256(file))`. Drop your connection mid-transfer and the retry uploads only the missing chunks. "Sent" appears after the receiver decrypted and saved the file, never before.
-- **Works while you're away.** Send to a device that is offline; the relay holds a sealed envelope in a TTL-capped mailbox and delivers on reconnect.
+- **Works while you're away.** Send to a device that is offline; the relay holds a sealed envelope in a TTL-capped mailbox and delivers on reconnect. Addressed by device id, a send queues itself when the target is not currently connected, so the transfer does not have to be retried by hand.
 - **Browse and pull.** Open any trusted device's files from your screen and fetch what you want. Every fetch notifies the target.
 - **Clipboard that follows you.** Copy on the phone, paste on the laptop. Text and images, newest clip wins, passwords and OTP codes skipped by default.
 - **Zero telemetry.** No trackers, no analytics, no third-party calls. Keys stay in Android Keystore and never leave your devices.
@@ -353,6 +353,14 @@ gaur-share list
 # Send a file to an Android device
 gaur-share send "Pixel 8" ~/Documents/notes.pdf ~/Documents/report.pdf
 
+# Send to a device that is switched off: it queues, and you can check on it
+gaur-share send android-f3dd4a01 ~/Documents/report.pdf
+gaur-share pending android-f3dd4a01
+
+# Control a phone's playback from the desktop
+gaur-share media "Lilly" play_pause
+gaur-share media "Lilly" volume 0.4
+
 # Send a link or a short text (use - to read stdin)
 gaur-share send-text "Pixel 8" "https://example.com/recipe"
 echo "otp 482913" | gaur-share send-text "Pixel 8" -
@@ -411,12 +419,22 @@ gaur-share cam "Lilly"
 
 # Feed the camera into a v4l2 loopback device (system webcam)
 gaur-share cam --loopback /dev/video0 "Lilly"
+
+# Check this machine end to end: config, token, link, tools, daemon
+gaur-share doctor
+
+# List the scripts this desktop will run for a trusted phone
+gaur-share commands
+
+# Validate ~/.config/gaur-share/commands.json and exit non-zero on a problem
+gaur-share commands --check
 ```
 
 #### On Android (`gaurPN`)
 1. In gaurPN, edit your active server profile to set your **Cluster Token** and relay address (`198.51.100.1:9876`).
 2. When connected to the VPN, the **Cluster Devices** card displays online peers.
 3. Tap any peer to pick a file and send it. Incoming files stream straight into your device's `Downloads` folder.
+   The terminal icon on a desktop's row opens **Desktop**: ask it for a screenshot of its screen, or run one of the scripts it allows. The desktop owns the command list, the phone never sends a shell command, and both the output and the picture come back as ordinary transfers.
 4. **Settings → Camera** enables camera requests from trusted devices, picks the default quality tier (1080p/720p/360p) and lens, and offers auto-accept for trusted devices. The camera permission is requested with the toggle.
 
 ### 4. Clipboard Sync
