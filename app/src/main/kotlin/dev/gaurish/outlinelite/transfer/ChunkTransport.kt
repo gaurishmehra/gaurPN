@@ -45,6 +45,9 @@ object ChunkTransport {
     private const val CONCURRENCY = 4
     private const val UPLOAD_ATTEMPTS = 6
     private const val DOWNLOAD_ATTEMPTS = 30
+
+    /** Ceiling on one chunk's whole retry window; see fetchChunkWithRetry. */
+    private const val FETCH_TOTAL_TIMEOUT_MS = 20_000L
     private const val STATUS_ATTEMPTS = 3
     private const val STATUS_BACKOFF_MS = 500L
 
@@ -418,7 +421,23 @@ object ChunkTransport {
             "&device_id=${Uri.encode(deviceId)}&cap=${Crypto.capabilityTag(peerKey, transferId, sessionId)}"
         var backoff = 100L
         var lastError: Throwable? = null
+        // A bound on the whole wait, not just on the attempt count. Thirty
+        // attempts with a two-second ceiling is about fifty seconds per
+        // missing chunk, and during that time this transfer id is held and a
+        // retry from the sender races a receive that cannot succeed. A killed
+        // sender should resolve in seconds: the .part and .state survive, so
+        // the sender's retry resumes exactly where this one gave up.
+        val deadline = System.nanoTime() + FETCH_TOTAL_TIMEOUT_MS * 1_000_000L
+        var attempts = 0
         repeat(DOWNLOAD_ATTEMPTS) {
+            if (System.nanoTime() > deadline) {
+                Log.w(
+                    TAG,
+                    "Chunk $index: giving up after $attempts attempt(s); the sender can resume",
+                )
+                return@repeat
+            }
+            attempts++
             try {
                 val request = Request.Builder()
                     .url(url)

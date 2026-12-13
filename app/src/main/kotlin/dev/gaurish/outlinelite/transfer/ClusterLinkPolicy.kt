@@ -34,6 +34,13 @@ object ClusterLinkPolicy {
      * @param hasToken a cluster key is configured; without it the relay
      *   rejects us and there is nothing to carry.
      * @param hasAccessKey an access key exists to carry a direct stream.
+     * @param tunnelPathDead the tunnel is up but its path is not carrying
+     *   traffic: connect attempts through the tun time out and pings go
+     *   unanswered. A VPN in this state (carrier NAT rebind, upstream lost
+     *   with no network callback) still looks CONNECTED to the system, so
+     *   without this input the link would be pinned to a route that cannot
+     *   deliver, and the phone would stay unreachable until something
+     *   external revived the tunnel.
      */
     fun owner(
         tunnelConnected: Boolean,
@@ -41,12 +48,15 @@ object ClusterLinkPolicy {
         shareWithoutVpn: Boolean,
         hasToken: Boolean,
         hasAccessKey: Boolean,
+        tunnelPathDead: Boolean = false,
     ): Owner = when {
         !hasToken -> Owner.NONE
         // The tunnel never runs without sharing: a session that carried no
         // peer plane would be a thing nobody asked for, and the home screen's
-        // single Disconnect control depends on this coupling holding.
-        tunnelConnected -> Owner.TUNNEL
+        // single Disconnect control depends on this coupling holding. A dead
+        // tunnel path is the one exception: keep the coupling, drop the
+        // preference, and let the direct route carry the link.
+        tunnelConnected && !tunnelPathDead -> Owner.TUNNEL
         // The link switch can only cancel the off-tunnel route.
         !linkEnabled -> Owner.NONE
         shareWithoutVpn && hasAccessKey -> Owner.DIRECT

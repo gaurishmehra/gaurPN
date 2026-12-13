@@ -236,6 +236,38 @@ class NotificationMirrorService : NotificationListenerService() {
         NotificationMirrorManager.onServiceConnected()
         NotificationMirrorManager.refresh(this)
         MediaSessionBridge.refresh(this)
+        // This is the one service Android is guaranteed to rebind after it
+        // kills the process: a notification listener is bound by the system
+        // for as long as the user has it enabled, and it keeps the process
+        // resident even when the foreground cluster service is not restarted.
+        // Observed on a real crash: the process came back, only this service
+        // was rebound, and the peer plane stayed down with nothing to re-arm
+        // it until the app was opened. Starting the monitor here closes that:
+        // it re-evaluates the link policy and restarts ClusterService, with no
+        // timer and no polling.
+        RelayManager.start(applicationContext)
+
+        // The tunnel has no callback of its own after a process death: Android
+        // revokes the VPN and rebinds this listener, whose service is the only
+        // app code guaranteed to run. Resume the tunnel here when the user's
+        // last deliberate action was Connect and keep-alive is still on.
+        val app = applicationContext
+        CoroutineScope(Dispatchers.IO).launch {
+            val wanted = runCatching { KeyRepository.tunnelWanted(app) }.getOrDefault(false)
+            val keepAlive = runCatching { KeyRepository.autoReconnect(app) }.getOrDefault(true)
+            val up = dev.gaurish.outlinelite.tunnel.TunnelState.status.phase ==
+                dev.gaurish.outlinelite.tunnel.TunnelPhase.CONNECTED
+            val key = runCatching { KeyRepository.activeKey(app) }.getOrNull()
+            val resume = dev.gaurish.outlinelite.tunnel.TunnelResumePolicy.shouldResume(
+                tunnelWanted = wanted,
+                autoReconnect = keepAlive,
+                phaseConnected = up,
+                hasKey = key != null,
+            )
+            if (!resume) return@launch
+            Log.i("gaurPN", "Tunnel was wanted before the process died; reconnecting")
+            dev.gaurish.outlinelite.tunnel.TunnelService.start(app, key!!)
+        }
     }
 
     override fun onListenerDisconnected() {

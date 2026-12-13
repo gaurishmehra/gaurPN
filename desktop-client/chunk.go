@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -230,9 +231,57 @@ func (a ChunkAuth) authQuery(transferID, sessionID string) string {
 	return v.Encode()
 }
 
+// chunkBaseEntry pins the authority chunk HTTP requests dial for one relay
+// address. It is keyed by that address because a process may talk to more
+// than one relay in its life (a test fixture, a reconfigured daemon), and an
+// unkeyed memo would keep pointing at a socket that has since closed.
+type chunkBaseEntry struct {
+	relayAddr string
+	dialAddr  string
+}
+
+// chunkBase holds the resolved authority for the current relay address, or nil
+// when it must be recomputed. It is cleared whenever the relay link is torn
+// down, because the link's loopback port dies with it.
+var chunkBase atomic.Pointer[chunkBaseEntry]
+
+// chunkBaseAddr is the host:port chunk requests must use. It is the same
+// authority the WebSocket uses: off-tunnel that is the link's loopback
+// address, not the relay address. Dialling cfg.RelayAddr directly works only
+// while the VPN carries it, so a VPN-less desktop could open the link,
+// register, accept a transfer, and then time out on the first chunk, which
+// reads exactly like a stalled send.
+//
+// A loopback relay address is already dialable, so it is used as-is and the
+// route logic is skipped: the link exists to reach an address that is not
+// routable, and asking it to carry loopback would only add a hop.
+func chunkBaseAddr(cfg Config) string {
+	relayAddr := cfg.RelayAddr
+	if entry := chunkBase.Load(); entry != nil && entry.relayAddr == relayAddr {
+		return entry.dialAddr
+	}
+	dialAddr := relayAddr
+	if !chunkHostIsLoopback(relayAddr) {
+		if resolved, err := ensureRelayAddr(cfg); err == nil && resolved != "" {
+			dialAddr = resolved
+		}
+	}
+	chunkBase.Store(&chunkBaseEntry{relayAddr: relayAddr, dialAddr: dialAddr})
+	return dialAddr
+}
+
+// chunkHostIsLoopback adapts the shared loopback check to a host:port pair.
+// An address that will not split is checked whole, so a bare host still works.
+func chunkHostIsLoopback(hostPort string) bool {
+	if host, _, err := net.SplitHostPort(hostPort); err == nil {
+		return isLoopbackHost(host)
+	}
+	return isLoopbackHost(strings.Trim(hostPort, "[]"))
+}
+
 func chunkEndpoint(cfg Config, auth ChunkAuth, transferID, sessionID string, index int) string {
 	return fmt.Sprintf("http://%s/chunk?transfer_id=%s&session_id=%s&index=%d&%s",
-		cfg.RelayAddr, url.QueryEscape(transferID), url.QueryEscape(sessionID), index,
+		chunkBaseAddr(cfg), url.QueryEscape(transferID), url.QueryEscape(sessionID), index,
 		auth.authQuery(transferID, sessionID))
 }
 
@@ -309,7 +358,7 @@ func fetchChunkWithRetry(ctx context.Context, cfg Config, auth ChunkAuth, transf
 
 func deleteTransfer(cfg Config, auth ChunkAuth, transferID, sessionID string) {
 	endpoint := fmt.Sprintf("http://%s/transfer?transfer_id=%s&session_id=%s&%s",
-		cfg.RelayAddr, url.QueryEscape(transferID), url.QueryEscape(sessionID),
+		chunkBaseAddr(cfg), url.QueryEscape(transferID), url.QueryEscape(sessionID),
 		auth.authQuery(transferID, sessionID))
 	req, err := http.NewRequest(http.MethodDelete, endpoint, nil)
 	if err != nil {
@@ -330,7 +379,7 @@ var chunkStatusBackoff = 500 * time.Millisecond
 // (sender-side resume). Returns nil on error → caller uploads everything.
 func fetchChunkStatus(cfg Config, auth ChunkAuth, transferID, sessionID string, count int) []int {
 	endpoint := fmt.Sprintf("http://%s/chunk/status?transfer_id=%s&session_id=%s&count=%d&%s",
-		cfg.RelayAddr, url.QueryEscape(transferID), url.QueryEscape(sessionID), count,
+		chunkBaseAddr(cfg), url.QueryEscape(transferID), url.QueryEscape(sessionID), count,
 		auth.authQuery(transferID, sessionID))
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {

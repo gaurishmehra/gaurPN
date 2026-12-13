@@ -122,6 +122,14 @@ internal class TransferEngine(
 
         val digest = ChunkTransport.FileDigest(fileHash, chunkHashes, chunkCount, fileSize)
         val missing = (0 until chunkCount).filter { it !in state.have }
+        // One line per offer. Without it a resumed transfer and a dropped one
+        // look identical from the outside, which is how a retry that was
+        // silently ignored went unnoticed.
+        Log.i(
+            TAG,
+            "v3 offer $transferId: ${missing.size}/$chunkCount chunk(s) needed, " +
+                "resumed=${state.have.isNotEmpty()}",
+        )
         val fileKey = Crypto.deriveFileKey(peerCryptoKey, transferId)
         val relayHost = RelayEndpoint.host(context)
         val notifId = NotificationIds.acquire(transferId, sending = false)
@@ -131,7 +139,7 @@ internal class TransferEngine(
         try {
             ChunkTransport.downloadMissing(
                 context = context,
-                client = RelayConnection.client,
+                client = RelayConnection.chunkClient,
                 relayHost = relayHost,
                 relayToken = relayToken,
                 deviceId = deviceId,
@@ -380,7 +388,7 @@ internal class TransferEngine(
 
         // The pipe outlives this coroutine on an OkHttp callback thread;
         // registering the Call lets stop() cancel an in-flight v1 receive.
-        val call = RelayConnection.client.newCall(request)
+        val call = RelayConnection.chunkClient.newCall(request)
         val registration = registry.register(transferId) { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
@@ -678,7 +686,7 @@ internal class TransferEngine(
         try {
             ChunkTransport.downloadMissing(
                 context = context,
-                client = RelayConnection.client,
+                client = RelayConnection.chunkClient,
                 relayHost = RelayEndpoint.host(context),
                 relayToken = relayToken,
                 deviceId = deviceId,

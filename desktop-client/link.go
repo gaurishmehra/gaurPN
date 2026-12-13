@@ -132,6 +132,9 @@ func closeRelayLinkLocked() {
 	if relayLinkCloser != nil {
 		relayLinkCloser()
 	}
+	// The loopback port dies with the link, so a memoised chunk authority
+	// would point at a closed socket.
+	chunkBase.Store(nil)
 	relayLinkAddr = ""
 	relayLinkIdent = ""
 	relayLinkCloser = nil

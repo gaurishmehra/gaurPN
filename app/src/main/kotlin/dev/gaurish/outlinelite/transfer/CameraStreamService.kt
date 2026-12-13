@@ -692,7 +692,7 @@ class CameraStreamService : Service() {
             .header("X-Gaur-Token", token)
             .post(body)
             .build()
-        val call = RelayConnection.client.newCall(request)
+        val call = RelayConnection.chunkClient.newCall(request)
         writerCall = call
         writerJob = serviceScope.launch(Dispatchers.IO) {
             try {

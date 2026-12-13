@@ -516,9 +516,18 @@ const camSocketBufferBytes = 256 * 1024
 
 // camPipeURL is the desktop's receiver address on the relay's existing /pipe
 // endpoint; transfer_id is the derived camera session id.
+// camPipeURL builds the receiver's GET.
+//
+// It must dial through the same route the WebSocket used — chunkBaseAddr, not
+// cfg.RelayAddr. The configured address is only reachable inside the VPN
+// tunnel; off-tunnel the relay is reached through the access key's forwarder
+// on loopback. Dialling the raw address with the VPN off meant the GET never
+// reached the relay: the phone accepted, started the camera, and the desktop
+// sat on "Waiting to accept" forever, because the rendezvous could never pair
+// the two sides. Same defect the chunk transport had.
 func camPipeURL(cfg Config, sessionID string) string {
 	return fmt.Sprintf("http://%s/pipe?transfer_id=%s&role=receiver&flush=1",
-		cfg.RelayAddr, url.QueryEscape(sessionID))
+		chunkBaseAddr(cfg), url.QueryEscape(sessionID))
 }
 
 // camDialStream performs one receiver GET. The token rides in a header, not

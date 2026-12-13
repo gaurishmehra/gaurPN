@@ -20,12 +20,14 @@ class ClusterLinkPolicyTest {
         share: Boolean = true,
         token: Boolean = true,
         key: Boolean = true,
+        pathDead: Boolean = false,
     ) = ClusterLinkPolicy.owner(
         tunnelConnected = tunnel,
         linkEnabled = enabled,
         shareWithoutVpn = share,
         hasToken = token,
         hasAccessKey = key,
+        tunnelPathDead = pathDead,
     )
 
     @Test
@@ -90,6 +92,52 @@ class ClusterLinkPolicyTest {
         assertFalse(ClusterLinkPolicy.linkDesired(false, true, false, true, true))
         assertTrue(ClusterLinkPolicy.linkDesired(true, false, true, true, true))
         assertFalse(ClusterLinkPolicy.linkDesired(true, true, true, false, true))
+    }
+
+    @Test
+    fun `a dead tunnel path yields the direct route`() {
+        // The VPN is up but its path is blackholed: the link must not be
+        // pinned to a route that cannot carry it.
+        assertEquals(
+            ClusterLinkPolicy.Owner.DIRECT,
+            owner(tunnel = true, pathDead = true, share = true, key = true),
+        )
+    }
+
+    @Test
+    fun `a dead tunnel path without the share setting drops the link`() {
+        // The user forbade the off-tunnel route; a broken tunnel cannot
+        // override that.
+        assertEquals(
+            ClusterLinkPolicy.Owner.NONE,
+            owner(tunnel = true, pathDead = true, share = false),
+        )
+    }
+
+    @Test
+    fun `a dead tunnel path without an access key drops the link`() {
+        // Nothing can carry the direct stream without the key.
+        assertEquals(
+            ClusterLinkPolicy.Owner.NONE,
+            owner(tunnel = true, pathDead = true, key = false),
+        )
+    }
+
+    @Test
+    fun `a dead tunnel path respects the link switch`() {
+        // The old coupling — the tunnel forces the link up even when the
+        // user switched it off — does not extend to the failover: the link
+        // switch cancels the off-tunnel route.
+        assertEquals(
+            ClusterLinkPolicy.Owner.NONE,
+            owner(tunnel = true, pathDead = true, enabled = false, share = true),
+        )
+    }
+
+    @Test
+    fun `a healthy tunnel path keeps preferring the tunnel`() {
+        assertEquals(ClusterLinkPolicy.Owner.TUNNEL, owner(tunnel = true, pathDead = false))
+        assertEquals(ClusterLinkPolicy.Owner.TUNNEL, owner(tunnel = true))
     }
 
     @Test

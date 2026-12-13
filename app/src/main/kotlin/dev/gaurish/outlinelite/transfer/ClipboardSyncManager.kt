@@ -2,9 +2,12 @@ package dev.gaurish.outlinelite.transfer
 
 import android.app.ActivityManager
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
@@ -25,6 +28,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -111,6 +115,7 @@ object ClipboardSyncManager {
         relayConnected = false
         pollJob?.cancel()
         pollJob = null
+        appContext?.let { unwatchScreen(it) }
         if (enabled) {
             updateState(ClipboardSyncPhase.WAITING_FOR_LINK, "Waiting for the relay link")
         } else {
@@ -156,12 +161,23 @@ object ClipboardSyncManager {
                 lastMessage = _state.value.lastMessage ?: "Watching the clipboard",
                 lastAt = System.currentTimeMillis(),
             )
+            watchScreen(ctx)
             pollJob = scope.launch { pollLoop(ctx) }
         }
     }
 
     private suspend fun pollLoop(context: Context) {
         while (currentCoroutineContext().isActive) {
+            // Wait for the screen rather than waking every interval to ask
+            // whether it is on. Checking is cheap but the wake is not: an idle
+            // phone in a pocket was waking every three seconds all night to be
+            // told the display was off. The flow is fed by a screen-on/off
+            // receiver, so this suspends with no timer until there is
+            // something to do.
+            if (!screenOn.value) {
+                screenOn.first { it }
+                continue
+            }
             try {
                 if (!applyingRemote && isDeviceInteractive(context)) {
                     val clip = readClipboard(context)
@@ -193,6 +209,51 @@ object ClipboardSyncManager {
             }
             delay(POLL_INTERVAL_MS)
         }
+    }
+
+    /** The display state, pushed by the system rather than polled. */
+    private val screenOn = kotlinx.coroutines.flow.MutableStateFlow(true)
+
+    private var screenReceiver: BroadcastReceiver? = null
+
+    /**
+     * Follows the display so [pollLoop] can park while it is off.
+     *
+     * ACTION_SCREEN_ON and ACTION_SCREEN_OFF are the only events Android offers
+     * for this; there is no clipboard-changed callback for a background app on
+     * Android 10+, which is why reading at all needs the overlay. The receiver
+     * exists so the *absence* of the screen costs nothing.
+     */
+    private fun watchScreen(context: Context) {
+        if (screenReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON -> screenOn.value = true
+                    Intent.ACTION_SCREEN_OFF -> screenOn.value = false
+                    Intent.ACTION_USER_PRESENT -> screenOn.value = true
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        // The sticky current value, so a receiver registered while the display
+        // is off starts parked instead of guessing.
+        val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        screenOn.value = power?.isInteractive ?: true
+        runCatching {
+            context.applicationContext.registerReceiver(receiver, filter)
+            screenReceiver = receiver
+        }.onFailure { Log.w(TAG, "Screen watch unavailable: ${it.message}") }
+    }
+
+    private fun unwatchScreen(context: Context) {
+        val receiver = screenReceiver ?: return
+        screenReceiver = null
+        runCatching { context.applicationContext.unregisterReceiver(receiver) }
     }
 
     private fun isDeviceInteractive(context: Context): Boolean {

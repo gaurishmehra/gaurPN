@@ -228,7 +228,7 @@ internal class OutboundSender(
         // Sender-side resume: ask the relay what is already staged and upload
         // only the rest. Fails open to a full upload.
         val present = ChunkTransport.fetchPresent(
-            RelayConnection.client, relayHost, relayToken, deviceId, peerCryptoKey, transferId, sessionId, digest.chunkCount,
+            RelayConnection.chunkClient, relayHost, relayToken, deviceId, peerCryptoKey, transferId, sessionId, digest.chunkCount,
         )
         val presentBytes = present.sumOf { ChunkTransport.chunkLength(it, digest.size).toLong() }
         val missing = (0 until digest.chunkCount).filter { it !in present }
@@ -237,7 +237,7 @@ internal class OutboundSender(
 
         ChunkTransport.uploadMissing(
             context = context,
-            client = RelayConnection.client,
+            client = RelayConnection.chunkClient,
             relayHost = relayHost,
             relayToken = relayToken,
             deviceId = deviceId,
@@ -568,7 +568,7 @@ internal class OutboundSender(
         try {
             ChunkTransport.uploadMissing(
                 context = context,
-                client = RelayConnection.client,
+                client = RelayConnection.chunkClient,
                 relayHost = relayHost,
                 relayToken = relayToken,
                 deviceId = deviceId,
@@ -619,7 +619,7 @@ internal class OutboundSender(
             NotificationIds.release(notifId)
         }
 
-        ChunkTransport.deleteTransfer(RelayConnection.client, relayHost, relayToken, deviceId, peerCryptoKey, transferId, sessionId)
+        ChunkTransport.deleteTransfer(RelayConnection.chunkClient, relayHost, relayToken, deviceId, peerCryptoKey, transferId, sessionId)
     }
 
     private fun completionTimeout(fileSize: Long): Long {

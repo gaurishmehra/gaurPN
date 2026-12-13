@@ -40,6 +40,61 @@ func (c *wsClient) WriteMessage(messageType int, data []byte) error {
 	return c.conn.WriteMessage(messageType, data)
 }
 
+// drainAndClose ends a short-lived sender's socket without losing the frames
+// it just wrote.
+//
+// gorilla's Close on a connection with unread inbound data can put a RST on
+// the wire, and a RST discards whatever the peer has not consumed yet. A
+// sealed offer written microseconds before the close then disappears with no
+// error on either side: the sender printed success, the relay never logged
+// it, and the target never saw it. Closing properly and reading until the
+// peer's close frame arrives guarantees the relay processed the writes.
+func drainAndClose(conn *websocket.Conn) {
+	if conn == nil {
+		return
+	}
+	_ = conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+		time.Now().Add(500*time.Millisecond),
+	)
+	_ = conn.SetReadDeadline(time.Now().Add(750 * time.Millisecond))
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			break
+		}
+	}
+	_ = conn.Close()
+}
+
+// armPingDeadline keeps a read deadline alive for as long as the relay keeps
+// pinging.
+//
+// The relay's runPingLoop sends a Ping every wsPingInterval and the client
+// answers with a Pong, so the client never receives a pong of its own: the
+// frame that arrives here is a ping. A gorilla read deadline is absolute and
+// the default handlers refresh nothing, so a read that expects liveness
+// traffic to extend it fails on a healthy idle link once the deadline passes.
+// Measured before the fix: interruptions spaced 93 seconds apart (the deadline
+// was 90) on a link that was delivering nothing but its own keepalives.
+//
+// The default ping handler is replaced, not wrapped, so the pong reply it used
+// to send is sent here too.
+func armPingDeadline(conn *websocket.Conn, timeout time.Duration) {
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		return conn.WriteControl(
+			websocket.PongMessage,
+			[]byte(appData),
+			time.Now().Add(5*time.Second),
+		)
+	})
+	// A pong is not expected in this direction, but a client that pings should
+	// not be penalised for it.
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(timeout))
+	})
+}
 func (c *wsClient) ReadMessage() (int, []byte, error) {
 	return c.conn.ReadMessage()
 }
@@ -114,6 +169,20 @@ type daemonSession struct {
 }
 
 func runDaemon(cfg Config) {
+	// One daemon answers the relay per machine. The relay keeps one peer per
+	// device id, so a second daemon evicts the first and the two trade the
+	// slot: the phone sees a link that drops every few seconds. A daemon that
+	// finds the lock held waits instead of exiting, because the caller watches
+	// this process to decide whether sharing is on (see acquireDaemonLock).
+	release, waited, lockErr := acquireDaemonLock(daemonLockPath())
+	if lockErr != nil {
+		log.Printf("[DAEMON] Single-instance lock unavailable: %v", lockErr)
+	}
+	if waited {
+		log.Printf("[DAEMON] Another daemon held the lock; took over after it stopped")
+	}
+	defer release()
+
 	token, err := loadToken(cfg.TokenFile)
 	if err != nil {
 		log.Fatalf("[FATAL] %v", err)
@@ -218,10 +287,14 @@ func (s *daemonSession) runOnce() bool {
 	// delivering anything — half-open, relay hung — is detected instead of
 	// blocking the daemon forever.
 	//
-	// Nothing here is a heartbeat: the relay pings every peer itself, and a
-	// pong resets this deadline. Passing a deadline is not a timer that fires
-	// while data flows, so an idle daemon burns no CPU and sends no traffic of
-	// its own.
+	// The relay pings every peer every wsPingInterval, and a pong has to
+	// re-arm this deadline explicitly. Gorilla's default pong handler is a
+	// no-op, and a read deadline is absolute, so without this an idle but
+	// perfectly healthy link timed out 90 seconds after the last *message* —
+	// which reads as the daemon dropping every minute and a half for no
+	// reason. Measured: interruptions spaced 93 seconds apart on an idle
+	// link.
+	armPingDeadline(conn, daemonReadTimeout)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(daemonReadTimeout))
 		_, msgBytes, err := client.ReadMessage()

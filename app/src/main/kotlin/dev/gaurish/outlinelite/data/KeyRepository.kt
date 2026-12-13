@@ -34,6 +34,15 @@ object KeyRepository {
     private val ACTIVE = stringPreferencesKey("active_id")
     private val AUTOSTART = booleanPreferencesKey("autostart")
     private val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
+    /**
+     * Whether a tunnel should be running when nothing is forcing it down.
+     *
+     * `autoReconnect` says "keep it alive while I am here"; this says "the last
+     * deliberate action was Connect". Without it a crash is indistinguishable
+     * from the user pressing Disconnect, and any recovery hook would restart a
+     * VPN they had switched off on purpose.
+     */
+    private val TUNNEL_WANTED = booleanPreferencesKey("tunnel_wanted")
     private val THEME = stringPreferencesKey("theme_mode")
     private val DEVICE_NAME = stringPreferencesKey("cluster_device_name")
     private val CLUSTER_TOKEN = stringPreferencesKey("cluster_token")
@@ -200,6 +209,13 @@ object KeyRepository {
 
     suspend fun autoReconnect(context: Context): Boolean =
         context.dataStore.data.first()[AUTO_RECONNECT] ?: true
+
+    suspend fun tunnelWanted(context: Context): Boolean =
+        context.dataStore.data.first()[TUNNEL_WANTED] ?: false
+
+    suspend fun setTunnelWanted(context: Context, wanted: Boolean) {
+        context.dataStore.edit { it[TUNNEL_WANTED] = wanted }
+    }
 
     suspend fun activeKey(context: Context): AccessKey? = withContext(Dispatchers.IO) {
         val prefs = context.dataStore.data.first()

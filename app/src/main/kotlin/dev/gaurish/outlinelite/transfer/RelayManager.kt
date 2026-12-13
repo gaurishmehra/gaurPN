@@ -26,7 +26,9 @@ import dev.gaurish.outlinelite.data.TransferSettingsRepository
 import dev.gaurish.outlinelite.data.TrustedDeviceRepository
 import dev.gaurish.outlinelite.tile.TileRefresh
 import dev.gaurish.outlinelite.tunnel.TunnelPhase
+import dev.gaurish.outlinelite.tunnel.TunnelService
 import dev.gaurish.outlinelite.tunnel.TunnelState
+import dev.gaurish.outlinelite.tunnel.TunnelStatus
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -35,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -44,10 +47,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import org.json.JSONObject
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -110,6 +117,28 @@ object RelayManager {
     private const val BROWSE_TIMEOUT_MS = 10_000L
     private val URL_REGEX = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE)
 
+    /**
+     * How long an unreferenced staging file is kept. A failed receive keeps its
+     * `.part`/`.state` so the sender can resume; a week is long enough that no
+     * realistic retry is still coming, and short enough that the files do not
+     * accumulate.
+     */
+    private const val STAGING_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+
+    /** Wait before re-subscribing a settings or policy flow that threw. */
+    private const val POLICY_RETRY_MS = 1_000L
+
+    /**
+     * How long the tunnel route stays out of favour after its path proved
+     * dead, before one probe is spent checking whether it came back. The
+     * direct route carries the link meanwhile, so this is a preference
+     * cooldown, not an outage.
+     */
+    private const val TUNNEL_PATH_COOLDOWN_MS = 5 * 60_000L
+
+    /** Bound on one tunnel-path probe connect. */
+    private const val TUNNEL_PATH_PROBE_TIMEOUT_MS = 5_000
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
 
@@ -126,8 +155,58 @@ object RelayManager {
     @Volatile
     private var linkOwner: ClusterLinkPolicy.Owner = ClusterLinkPolicy.Owner.NONE
 
+    /**
+     * Wall-clock deadline until which the tunnel path is treated as dead
+     * (0 = healthy). Set when a tunnel-mode socket proves the path is not
+     * carrying traffic, cleared when a tunnel-mode socket opens or a probe
+     * reconnects. Emissions re-run the link policy, so flipping it is the
+     * failover: the owner moves to DIRECT and back without any timer while
+     * the link is healthy.
+     */
+    private val tunnelPathDeadUntil = MutableStateFlow(0L)
+
+    /** Single-shot probe scheduled for the moment a cooldown expires. */
+    private var tunnelPathProbeJob: Job? = null
+
     @Volatile
     private var deviceId: String = ""
+
+    /**
+     * How many times the link has dropped since the process started, and when
+     * the current socket opened. Both are event-driven: they move on a phase
+     * change, never on a timer. The point is that "it drops" becomes a number
+     * the user can read without a log.
+     */
+    @Volatile
+    private var linkDrops: Int = 0
+
+
+    /** One line for the link notification; null when there is nothing to say. */
+    internal fun linkHealthLine(): String? = when (_link.value) {
+        RelayLinkPhase.ONLINE -> {
+            val peers = _peers.value.size
+            val drops = if (linkDrops > 0) " · $linkDrops drop${if (linkDrops == 1) "" else "s"}" else ""
+            val deviceWord = if (peers == 1) "1 device" else "$peers devices"
+            // No uptime here on purpose. The notification is repainted only on
+            // a phase change, so a minutes-since-connect figure would be
+            // correct for a moment and then sit there lying: "up 2m" three
+            // hours later is worse than saying nothing. Devices and drops only
+            // move on events, so they stay true between repaints.
+            "Online · $deviceWord$drops"
+        }
+        RelayLinkPhase.CONNECTING -> "Reconnecting" + if (linkDrops > 0) {
+            " · $linkDrops drop${if (linkDrops == 1) "" else "s"} so far"
+        } else {
+            ""
+        }
+        RelayLinkPhase.AUTH_FAILED -> "Cluster key rejected"
+        RelayLinkPhase.UNREACHABLE -> "Relay unreachable" + if (linkDrops > 0) {
+            " · $linkDrops drop${if (linkDrops == 1) "" else "s"} so far"
+        } else {
+            ""
+        }
+        RelayLinkPhase.DISABLED -> null
+    }
 
     private val _peers = MutableStateFlow<List<ClusterPeer>>(emptyList())
     val peers: StateFlow<List<ClusterPeer>> = _peers.asStateFlow()
@@ -282,25 +361,44 @@ object RelayManager {
         monitorJob = scope.launch {
             // Request toggles are cached here so the WS thread never blocks
             // on DataStore; the initial values are the fail-closed defaults.
+            observeSetting(
+                "File-request setting",
+                TransferSettingsRepository.observeAllowFileRequests(appCtx),
+            ) { allowFileRequests = it }
+            observeSetting(
+                "Screenshot-request setting",
+                TransferSettingsRepository.observeAllowScreenshotRequests(appCtx),
+            ) { allowScreenshotRequests = it }
+            observeSetting(
+                "Camera-request setting",
+                TransferSettingsRepository.observeAllowCameraRequests(appCtx),
+            ) { allowCameraRequests = it }
+            observeSetting(
+                "Camera auto-accept setting",
+                TransferSettingsRepository.observeCameraAutoAcceptTrusted(appCtx),
+            ) { cameraAutoAcceptTrusted = it }
+            // Housekeeping: staging files from transfers nobody is resuming
+            // are invisible to the user and never expire on their own. One
+            // directory listing per process start, off the main thread.
             launch {
-                TransferSettingsRepository.observeAllowFileRequests(appCtx)
-                    .catch { Log.w(TAG, "File-request setting unavailable: ${it.message}") }
-                    .collect { allowFileRequests = it }
+                runCatching {
+                    val downloads = android.os.Environment
+                        .getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+                    val removed = TransferStaging.sweepStale(downloads, STAGING_MAX_AGE_MS)
+                    if (removed > 0) Log.i(TAG, "Swept $removed abandoned staging file(s)")
+                }
             }
+            // Re-arm the process holder when its service record disappears
+            // without the policy changing. START_STICKY covers a killed
+            // process; this covers a service removed under a live process,
+            // where nothing else would ever ask for it again.
             launch {
-                TransferSettingsRepository.observeAllowScreenshotRequests(appCtx)
-                    .catch { Log.w(TAG, "Screenshot-request setting unavailable: ${it.message}") }
-                    .collect { allowScreenshotRequests = it }
-            }
-            launch {
-                TransferSettingsRepository.observeAllowCameraRequests(appCtx)
-                    .catch { Log.w(TAG, "Camera-request setting unavailable: ${it.message}") }
-                    .collect { allowCameraRequests = it }
-            }
-            launch {
-                TransferSettingsRepository.observeCameraAutoAcceptTrusted(appCtx)
-                    .catch { Log.w(TAG, "Camera auto-accept setting unavailable: ${it.message}") }
-                    .collect { cameraAutoAcceptTrusted = it }
+                ClusterService.runningFlow.collect { serviceUp ->
+                    if (!serviceUp && RelayConnection.linkDesired) {
+                        Log.i(TAG, "Cluster service vanished with the link wanted; re-arming")
+                        ClusterService.sync(appCtx, true)
+                    }
+                }
             }
             deviceId = KeyRepository.getOrCreateDeviceId(appCtx)
             Log.i(TAG, "Relay identity: $deviceId")
@@ -312,16 +410,64 @@ object RelayManager {
                 TunnelState.flow,
                 TransferSettingsRepository.observeShareWithoutVpn(appCtx),
                 TransferSettingsRepository.observeClusterLinkEnabled(appCtx),
-            ) { status, shareOffTunnel, linkEnabled -> Triple(status, shareOffTunnel, linkEnabled) }
-                .catch { Log.w(TAG, "Link policy stream failed: ${it.message}") }
-                .collect { (status, shareOffTunnel, linkEnabled) ->
+                tunnelPathDeadUntil,
+            ) { status, shareOffTunnel, linkEnabled, deadUntil ->
+                LinkPolicyInputs(status, shareOffTunnel, linkEnabled, System.currentTimeMillis() < deadUntil)
+            }
+                // A terminating error used to end this collector for good:
+                // one transient DataStore throw and the link policy was never
+                // evaluated again, so the peer plane stayed down until the
+                // process restarted. Retry instead, and let the supervisor in
+                // RelayConnection keep the socket converging meanwhile.
+                .retryWhen { cause, _ ->
+                    Log.w(TAG, "Link policy stream failed: ${cause.message}; retrying")
+                    delay(POLICY_RETRY_MS)
+                    true
+                }
+                .collect { inputs ->
+                    // The dead-path mark only means something while the
+                    // tunnel is up. A tunnel leaving CONNECTED — a user stop,
+                    // a bounce, a crash — is a different state the policy
+                    // already grades on its own, and the next engine starts
+                    // with a fresh upstream; keeping the mark would hold the
+                    // direct preference for up to the whole cooldown after
+                    // the tunnel is already back and healthy. A path that is
+                    // still dead re-marks within one failed dial.
+                    if (inputs.status.phase != TunnelPhase.CONNECTED) {
+                        clearTunnelPathDeadMark()
+                    }
                     applyLinkPolicy(
                         appCtx,
-                        tunnelConnected = status.phase == TunnelPhase.CONNECTED,
-                        shareWithoutVpn = shareOffTunnel,
-                        linkEnabled = linkEnabled,
+                        tunnelConnected = inputs.status.phase == TunnelPhase.CONNECTED,
+                        shareWithoutVpn = inputs.shareOffTunnel,
+                        linkEnabled = inputs.linkEnabled,
+                        tunnelPathDead = inputs.tunnelPathDead,
                     )
                 }
+        }
+    }
+
+    /**
+     * Collects a settings flow and re-subscribes if it throws.
+     *
+     * A plain `catch` ends collection for good, which silently pins the flag
+     * to its startup default until the process restarts. The toggle then
+     * looks broken rather than failed, and a security switch that defaults
+     * closed can never be turned on.
+     */
+    private fun <T> CoroutineScope.observeSetting(
+        name: String,
+        flow: Flow<T>,
+        apply: (T) -> Unit,
+    ) {
+        launch {
+            flow
+                .retryWhen { cause, _ ->
+                    Log.w(TAG, "$name unavailable: ${cause.message}; retrying")
+                    delay(POLICY_RETRY_MS)
+                    true
+                }
+                .collect(apply)
         }
     }
 
@@ -336,6 +482,7 @@ object RelayManager {
         tunnelConnected: Boolean,
         shareWithoutVpn: Boolean,
         linkEnabled: Boolean,
+        tunnelPathDead: Boolean = false,
     ) {
         val token = KeyRepository.getClusterToken(context)
         val hasAccessKey = KeyRepository.activeKey(context) != null
@@ -345,11 +492,13 @@ object RelayManager {
             shareWithoutVpn = shareWithoutVpn,
             hasToken = token.isNotBlank(),
             hasAccessKey = hasAccessKey,
+            tunnelPathDead = tunnelPathDead,
         )
         Log.i(
             TAG,
             "Link policy: owner=$owner tunnel=$tunnelConnected link=$linkEnabled " +
-                "offTunnel=$shareWithoutVpn token=${token.isNotBlank()} key=$hasAccessKey",
+                "offTunnel=$shareWithoutVpn token=${token.isNotBlank()} key=$hasAccessKey" +
+                if (tunnelPathDead) " path=dead" else "",
         )
         RelayConnection.linkDesired = owner != ClusterLinkPolicy.Owner.NONE
 
@@ -390,6 +539,86 @@ object RelayManager {
         ClusterService.sync(context, owner != ClusterLinkPolicy.Owner.NONE)
     }
 
+    /**
+     * The tunnel path proved it cannot carry traffic. Two things happen:
+     * the link policy stops preferring the tunnel (the emission re-runs it,
+     * moving the socket to the direct route while the cooldown lasts), and
+     * the tunnel itself is asked to rebuild — a connected VPN whose upstream
+     * died silently only recovers by bouncing its engine. The direct route
+     * keeps the phone reachable throughout, so this is a preference change,
+     * not an outage.
+     */
+    private fun markTunnelPathDead(context: Context) {
+        val until = System.currentTimeMillis() + TUNNEL_PATH_COOLDOWN_MS
+        if (tunnelPathDeadUntil.value == until) return
+        Log.w(TAG, "Tunnel path is not carrying traffic; direct route preferred")
+        tunnelPathDeadUntil.value = until
+        TunnelService.requestPathHeal(context)
+        scheduleTunnelPathProbe(context, until)
+    }
+
+    /**
+     * Drops the dead-path mark and the probe chain that tends it. Called when
+     * the tunnel leaves CONNECTED (a stop or a bounce is a state change, not a
+     * path verdict) and when a tunnel-mode socket opens (the path carried a
+     * link, the verdict is in).
+     */
+    private fun clearTunnelPathDeadMark() {
+        if (tunnelPathDeadUntil.value != 0L) tunnelPathDeadUntil.value = 0L
+        tunnelPathProbeJob?.cancel()
+        tunnelPathProbeJob = null
+    }
+
+    /**
+     * One probe, at the moment the cooldown expires — no steady-state timer:
+     * the chain only exists after a real failure and dies with the next
+     * successful tunnel-mode open. A probe that connects clears the mark and
+     * the link policy moves the socket back; a failed probe re-arms the
+     * cooldown and the link stays on the direct route.
+     */
+    private fun scheduleTunnelPathProbe(context: Context, until: Long) {
+        val appCtx = context.applicationContext
+        tunnelPathProbeJob?.cancel()
+        tunnelPathProbeJob = scope.launch {
+            val wait = until - System.currentTimeMillis()
+            if (wait > 0) delay(wait)
+            if (tunnelPathDeadUntil.value == 0L) return@launch
+            val alive = probeTunnelPath(appCtx)
+            if (alive) {
+                Log.i(TAG, "Tunnel path probe connected; returning to the tunnel route")
+                tunnelPathDeadUntil.value = 0L
+            } else {
+                Log.i(TAG, "Tunnel path probe failed; staying on the direct route")
+                val next = System.currentTimeMillis() + TUNNEL_PATH_COOLDOWN_MS
+                tunnelPathDeadUntil.value = next
+                scheduleTunnelPathProbe(appCtx, next)
+            }
+        }
+    }
+
+    /**
+     * Cheapest full-path check: one TCP connect to the relay through the tun.
+     * The kernel routes the relay address into the VPN while it is up, so a
+     * successful connect proves tun, engine, Shadowsocks hop and relay are
+     * all carrying traffic — without disturbing a direct-route link that may
+     * be live at the same time.
+     */
+    private suspend fun probeTunnelPath(context: Context): Boolean {
+        if (TunnelState.flow.value.phase != TunnelPhase.CONNECTED) return false
+        val hostPort = RelayEndpoint.host(context)
+        val host = hostPort.substringBefore(':')
+        val port = hostPort.substringAfter(':').toIntOrNull() ?: return false
+        return runCatching {
+            withContext(Dispatchers.IO) {
+                Socket().use { socket ->
+                    socket.tcpNoDelay = true
+                    socket.connect(InetSocketAddress(host, port), TUNNEL_PATH_PROBE_TIMEOUT_MS)
+                }
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     private fun watchDefaultNetwork(context: Context) {
         if (networkCallback != null) return
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
@@ -424,10 +653,19 @@ object RelayManager {
         if (!RelayConnection.linkDesired) return
         Log.i(TAG, "Relay link rebuild: $reason")
         RelayConnection.close()
+        // The network just changed. Counting that as another failed attempt
+        // would make a fresh path inherit the old one's penalty, so a tunnel
+        // toggle could leave the phone waiting thirty seconds on a link that
+        // was ready immediately.
+        RelayConnection.resetBackoff()
         RelayConnection.scheduleReconnect(context)
     }
 
     private fun connectRelay(context: Context, token: String) {
+        // The route this dial rides, captured before any callback can fire:
+        // a policy flip while the handshake runs must not misattribute the
+        // outcome to the new owner.
+        val dialOwner = linkOwner
         _link.value = RelayLinkPhase.CONNECTING
         TileRefresh.request(context)
         RelayConnection.connect(context, token, deviceId, object : RelayConnection.Listener {
@@ -441,8 +679,13 @@ object RelayManager {
                 relayToken: String,
                 peerCryptoKey: ByteArray,
             ) {
+                if (dialOwner == ClusterLinkPolicy.Owner.TUNNEL && tunnelPathDeadUntil.value != 0L) {
+                    Log.i(TAG, "Tunnel path carried a link again; preference restored")
+                    clearTunnelPathDeadMark()
+                }
                 _link.value = RelayLinkPhase.ONLINE
                 TileRefresh.request(context)
+                ClusterService.refreshStatus(context)
                 requestPeerList(socket)
                 ClipboardSyncManager.onRelayConnected(context)
                 MediaSessionBridge.onRelayConnected(context)
@@ -459,6 +702,7 @@ object RelayManager {
             }
 
             override fun onClosed(context: Context, code: Int) {
+                if (code != 1000 && code != 1001) linkDrops++
                 _link.value = if (code == 1000 || code == 1001) {
                     RelayLinkPhase.DISABLED
                 } else {
@@ -468,9 +712,20 @@ object RelayManager {
                 stopStatusPublisher()
                 ClipboardSyncManager.onRelayDisconnected()
                 TileRefresh.request(context)
+                ClusterService.refreshStatus(context)
             }
 
             override fun onFailure(context: Context, httpCode: Int?) {
+                // A network-level failure on the tunnel route (no HTTP answer
+                // at all) is the only evidence the tun path is dead. An HTTP
+                // code — even 401 — proves the relay was reached, so the path
+                // is fine and must not be marked. Only the tunnel route is
+                // graded: the direct stream failing says nothing about the
+                // tun.
+                if (dialOwner == ClusterLinkPolicy.Owner.TUNNEL && httpCode == null) {
+                    markTunnelPathDead(context)
+                }
+                linkDrops++
                 _link.value = if (httpCode == 401 || httpCode == 403) {
                     RelayLinkPhase.AUTH_FAILED
                 } else {
@@ -480,6 +735,7 @@ object RelayManager {
                 stopStatusPublisher()
                 ClipboardSyncManager.onRelayDisconnected()
                 TileRefresh.request(context)
+                ClusterService.refreshStatus(context)
             }
         })
     }
@@ -1184,6 +1440,15 @@ object RelayManager {
         if (targetId != deviceId || msgId.isBlank() || ts <= 0L || kind.isBlank() ||
             nonceB64.isBlank() || dataB64.isBlank()
         ) {
+            // Silent by design for a forged frame, but a real sender that
+            // disagrees with us about a field is worth one line: without it
+            // a whole transfer class disappears with no trace.
+            Log.i(
+                TAG,
+                "Dropped sealed '$kind' from $targetId: " +
+                    "targetMatch=${targetId == deviceId} msgId=${msgId.isNotBlank()} " +
+                    "ts=$ts nonce=${nonceB64.isNotBlank()} data=${dataB64.isNotBlank()}",
+            )
             return
         }
         val token = KeyRepository.getClusterToken(context)
@@ -2650,3 +2915,11 @@ object RelayManager {
         _transferState.value = TransferState.Idle
     }
 }
+
+/** The four inputs the link policy is re-evaluated against, as one value. */
+private data class LinkPolicyInputs(
+    val status: TunnelStatus,
+    val shareOffTunnel: Boolean,
+    val linkEnabled: Boolean,
+    val tunnelPathDead: Boolean,
+)

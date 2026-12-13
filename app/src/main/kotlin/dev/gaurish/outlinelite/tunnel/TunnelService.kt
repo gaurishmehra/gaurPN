@@ -12,6 +12,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
@@ -94,6 +95,28 @@ class TunnelService : VpnService() {
         override fun getResolvers(): String = systemResolverCsv()
     }
 
+    /**
+     * Recovery hook for the crash case.
+     *
+     * When a VpnService's process dies, Android revokes the tunnel and rebinds
+     * the service with `SERVICE_INTERFACE`, but it does not re-deliver the start
+     * intent: `onStartCommand` never runs, so the recovery there cannot fire.
+     * Measured live: crashing with the tunnel up left the VPN DISCONNECTED with
+     * the service record present and no app log at all — the recovery had no
+     * hook to run on.
+     *
+     * Only fires when nothing is set up, so a normal connect (where the intent
+     * arrives moments later) is never raced.
+     */
+    override fun onBind(intent: Intent?): IBinder? {
+        if (intent?.action == SERVICE_INTERFACE && activeConfig == null && goTunnel == null) {
+            if (recoverAfterRestart()) {
+                Log.i(TAG, "Restart recovery: bound after a process death")
+            }
+        }
+        return super.onBind(intent)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.i(TAG, "onStartCommand: action=${intent?.action ?: "<null>"} gen=$generation")
         when (intent?.action) {
@@ -114,7 +137,21 @@ class TunnelService : VpnService() {
                             .onFailure { t -> fail(t.logMessage()) }
                     }
                 }
-                return START_NOT_STICKY
+                // Sticky, not redelivered: after a kill the service must
+                // come back, but replaying the toggle would flip the setting
+                // a second time. A sticky restart carries no intent, which
+                // lands in the recovery branch below.
+                return START_STICKY
+            }
+            ACTION_HEAL -> {
+                // Only meaningful while the tunnel claims to be up: the point
+                // is to replace an engine whose upstream silently died while
+                // the system still reports the VPN connected.
+                if (TunnelState.status.phase == TunnelPhase.CONNECTED) {
+                    Log.i(TAG, "heal requested: rebuilding a connected tunnel whose path is suspect")
+                    scheduleDebouncedBounce()
+                }
+                return START_STICKY
             }
             ACTION_START -> {
                 val config = intent.getStringExtra(EXTRA_CONFIG_JSON)
@@ -158,7 +195,72 @@ class TunnelService : VpnService() {
         }
         // Everything else (unknown or null action) must not be redelivered —
         // a redelivered toggle or stop after process death would be a bug.
-        return START_NOT_STICKY
+        //
+        // A null action is what Android sends when it restarts a sticky
+        // service after killing the process. Returning here leaves the VPN
+        // down until the user notices, which is the one outcome a VPN must
+        // never produce, so rebuild from persisted state instead.
+        return if (recoverAfterRestart()) START_STICKY else START_NOT_STICKY
+    }
+
+    /**
+     * Rebuilds the tunnel after Android killed the process.
+     *
+     * Nothing can be redelivered here, so the decision is re-derived: the user
+     * still wants keep-alive, and an access key is still configured. Returns
+     * true when a recovery attempt was started, so the caller can ask Android
+     * to restart the service again if this one dies too.
+     *
+     * This runs only on an actual service start, so it costs nothing while the
+     * process is alive and needs no timer.
+     */
+    private fun recoverAfterRestart(): Boolean {
+        if (userStopped) return false
+        // Discharge any foreground obligation before the async work, so a
+        // slow DataStore read cannot miss the five-second window.
+        runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }
+        serviceScope.launch(tunnelDispatcher) {
+            val keepAlive = runCatching {
+                KeyRepository.autoReconnect(this@TunnelService)
+            }.getOrDefault(true)
+            val key = runCatching {
+                KeyRepository.activeKey(this@TunnelService)
+            }.getOrNull()
+            val decision = RestartRecoveryPolicy.action(
+                userStopped = userStopped,
+                keepAlive = keepAlive,
+                hasKey = key != null,
+            )
+            if (decision == RestartRecoveryPolicy.Action.STAY_DOWN) {
+                Log.i(
+                    TAG,
+                    "Restart recovery: staying down (keepAlive=$keepAlive key=${key != null})",
+                )
+                stopSelfSafely()
+                return@launch
+            }
+            val activeKey = key ?: return@launch
+            Log.i(TAG, "Restart recovery: reconnecting ${activeKey.name}")
+            TunnelState.update {
+                it.copy(phase = TunnelPhase.RECONNECTING, connectedAt = 0L, attempt = 0)
+            }
+            pushNotification()
+            start(this@TunnelService, activeKey)
+        }
+        return true
+    }
+
+    /** Stops the service without claiming the user did it. */
+    private fun stopSelfSafely() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+        stopSelf()
     }
 
     private suspend fun connectTunnel(configJson: String, gen: Int) {
@@ -237,6 +339,9 @@ class TunnelService : VpnService() {
             )
         }
         Log.i(TAG, "connected (gen $gen)")
+        // The tunnel is up, so it is wanted: a later crash should bring it back
+        // rather than leaving it down until the app is opened.
+        runCatching { KeyRepository.setTunnelWanted(this@TunnelService, true) }
         pushNotification()
         startNetworkMonitoring()
         startWatchdog()
@@ -487,6 +592,11 @@ class TunnelService : VpnService() {
 
     private fun stopTunnel() {
         userStopped = true
+        // A deliberate stop is not a crash. Persist that so no recovery hook
+        // restarts a tunnel the user switched off.
+        serviceScope.launch {
+            runCatching { KeyRepository.setTunnelWanted(this@TunnelService, false) }
+        }
         generation += 1
         watchdog?.cancel()
         watchdog = null
@@ -725,6 +835,16 @@ class TunnelService : VpnService() {
         const val ACTION_START = "dev.gaurish.outlinelite.action.START"
         const val ACTION_STOP = "dev.gaurish.outlinelite.action.STOP"
         const val ACTION_TOGGLE_LAN = "dev.gaurish.outlinelite.action.TOGGLE_LAN"
+
+        /**
+         * Asks a running tunnel to rebuild its engine because the path is
+         * suspected dead (link pings unanswered, connects through the tun
+         * timing out). A plain start with the same config is a no-op when the
+         * tunnel looks connected, so this is the only route to a bounce from
+         * outside the service.
+         */
+        const val ACTION_HEAL = "dev.gaurish.outlinelite.action.HEAL"
+
         private const val EXTRA_CONFIG_JSON = "config_json"
         private const val EXTRA_NAME = "name"
         private val WATCHDOG_INTERVAL_MS = 10_000L
@@ -741,6 +861,18 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_CONFIG_JSON, key.configJson())
                 .putExtra(EXTRA_NAME, key.name)
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        /**
+         * Best-effort heal: delivers ACTION_HEAL to a running tunnel. Sent
+         * with a plain startService because it targets an already-running
+         * foreground service (the tunnel up) and creates no new foreground
+         * obligation of its own.
+         */
+        fun requestPathHeal(context: Context) {
+            val intent = Intent(context, TunnelService::class.java).setAction(ACTION_HEAL)
+            runCatching { context.startService(intent) }
+                .onFailure { Log.w(TAG, "Could not request tunnel heal: ${it.message}") }
         }
 
         /** Push the current state to the QS tile. */

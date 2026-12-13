@@ -13,6 +13,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.gaurish.outlinelite.MainActivity
 import dev.gaurish.outlinelite.R
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Keeps the cluster link alive while the VPN is off.
@@ -44,8 +47,10 @@ class ClusterService : Service() {
         // killed the process.
         startForegroundCompat()
         running = true
+        _running.value = true
         if (intent?.action == ACTION_STOP) {
             running = false
+            _running.value = false
             stopSelfSafely()
             return START_NOT_STICKY
         }
@@ -56,6 +61,7 @@ class ClusterService : Service() {
 
     override fun onDestroy() {
         running = false
+        _running.value = false
         Log.i(TAG, "Cluster service stopping")
         super.onDestroy()
     }
@@ -75,30 +81,8 @@ class ClusterService : Service() {
         )
     }
 
-    private fun buildNotification(): Notification {
-        val contentIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val builder = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_key)
-            .setContentTitle(getString(R.string.cluster_link_title))
-            .setContentText(getString(R.string.cluster_link_body))
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            // Grouped with the tunnel notification so a phone that is both
-            // connected and sharing shows one group, not two strangers.
-            .setGroup(STATE_GROUP)
-            .setContentIntent(contentIntent)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            builder.setChannelId(CHANNEL)
-        }
-        return builder.build()
-    }
+    private fun buildNotification(): Notification = buildLinkNotification(this)
+
 
     private fun stopSelfSafely() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -118,9 +102,67 @@ class ClusterService : Service() {
         private const val ACTION_START = "dev.gaurish.outlinelite.action.START_CLUSTER"
         private const val ACTION_STOP = "dev.gaurish.outlinelite.action.STOP_CLUSTER"
 
+        /**
+         * Repaints the ongoing notification after a phase change.
+         *
+         * The notification is the one surface a user sees without opening the
+         * app, so the link's actual state belongs there: "online, two devices,
+         * up 14m" or "reconnecting, 3 drops so far". Before this it always
+         * said the same sentence, which meant a phone that had been dropping
+         * all evening looked identical to a healthy one.
+         */
+        fun refreshStatus(context: Context) {
+            if (!running) return
+            runCatching {
+                context.getSystemService(NotificationManager::class.java)
+                    ?.notify(NOTIFICATION_ID, buildLinkNotification(context))
+            }
+        }
+
+        private fun buildLinkNotification(context: Context): Notification {
+            val contentIntent = PendingIntent.getActivity(
+                context,
+                0,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            // The live state when there is one, the static promise otherwise.
+            val body = RelayManager.linkHealthLine()
+                ?: context.getString(R.string.cluster_link_body)
+            val builder = NotificationCompat.Builder(context, CHANNEL)
+                .setSmallIcon(R.drawable.ic_key)
+                .setContentTitle(context.getString(R.string.cluster_link_title))
+                .setContentText(body)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            // Grouped with the tunnel notification so a phone that is both
+            // connected and sharing shows one group, not two strangers.
+            .setGroup(STATE_GROUP)
+            .setContentIntent(contentIntent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setChannelId(CHANNEL)
+            }
+            return builder.build()
+        }
+
         /** Whether a service instance is up; guards start/stop churn. */
         @Volatile
         private var running = false
+
+        /**
+         * The same fact as [running], observable.
+         *
+         * A service record can disappear while the process lives on: the
+         * system prunes it, or a notification listener keeps the process
+         * resident. Nothing re-evaluates the link policy when that happens,
+         * because the policy's inputs did not change, so the peer plane would
+         * sit down until the user touched something. RelayManager watches this
+         * and re-arms the service instead.
+         */
+        private val _running = MutableStateFlow(false)
+        internal val runningFlow: StateFlow<Boolean> = _running.asStateFlow()
 
         /**
          * Brings the service in line with the link owner. Called by the relay
