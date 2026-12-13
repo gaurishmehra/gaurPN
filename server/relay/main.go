@@ -45,6 +45,15 @@ const (
 )
 
 // WebSocket liveness windows. The relay pings every client each
+// defaultChunkTTL is how long a staged transfer survives without activity.
+//
+// It must stay longer than defaultMailboxTTL. A queued offer refers to
+// ciphertext the receiver will fetch when it reconnects, so if the offer
+// outlived the chunks, a device that was offline long enough would be told
+// about a transfer that no longer exists and could only fail. The mailbox
+// expiring first keeps every delivered offer collectable.
+const defaultChunkTTL = 24 * time.Hour
+
 // wsPingInterval; a client that neither sends traffic nor answers pings
 // within wsReadWindow is dropped instead of lingering forever as a stale
 // "online" peer. Every write to a client is bounded by wsWriteTimeout so
@@ -1204,6 +1213,41 @@ func (h *Hub) handleTransferDelete(w http.ResponseWriter, r *http.Request) {
 // handleHealth reports relay stats. It reads hub.peers through peerCount so
 // the map is never touched without the hub mutex while WebSocket peers join
 // and leave concurrently.
+// handleMailboxStatus answers "what is waiting for this device".
+//
+// A sender that queued a transfer has no way to tell whether the relay still
+// holds it, so the alternative to asking was guessing. The reply is routing
+// metadata only: count, bytes, and when the oldest entry expires. The relay
+// cannot open an envelope, so there is nothing else it could reveal.
+func (h *Hub) handleMailboxStatus(w http.ResponseWriter, r *http.Request) {
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
+	token := requestToken(r)
+	if !isValidTargetID(target) || !h.authGate(w, r, token) {
+		http.Error(w, "Unauthorized or invalid params", http.StatusUnauthorized)
+		return
+	}
+	status := h.mailbox.Status(target)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(status)
+}
+
+// isValidTargetID matches the charset the relay accepts for a device id, so a
+// caller cannot use the endpoint to probe arbitrary map keys.
+func isValidTargetID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 	transfers, bytes := h.chunks.Stats()
 	mailboxPeers, mailboxBytes := h.mailbox.Stats()
@@ -1321,6 +1365,7 @@ func newRelayMux(h *Hub) *http.ServeMux {
 	mux.HandleFunc("/pipe", h.handlePipe)
 	registerChunkRoutes(mux, h)
 	mux.HandleFunc("/health", h.handleHealth)
+	mux.HandleFunc("/mailbox", h.handleMailboxStatus)
 	return mux
 }
 
@@ -1357,7 +1402,7 @@ func main() {
 	flag.StringVar(&cfg.TokenEnv, "token-env", "GAURPN_CLUSTER_TOKEN", "Environment variable for token fallback")
 	chunkDir := flag.String("chunk-dir", filepath.Join(os.TempDir(), "gaur-relay-chunks"), "Directory for resumable chunk staging (empty = memory only)")
 	chunkMax := flag.Int64("chunk-max-bytes", 8<<30, "Maximum bytes of staged chunks across all transfers")
-	chunkTTL := flag.Duration("chunk-ttl", 24*time.Hour, "Idle time before a staged transfer is evicted")
+	chunkTTL := flag.Duration("chunk-ttl", defaultChunkTTL, "Idle time before a staged transfer is evicted")
 	mailboxTTL := flag.Duration("mailbox-ttl", defaultMailboxTTL, "How long sealed messages for offline peers are held")
 	mailboxMax := flag.Int64("mailbox-max-bytes", defaultMailboxMaxBytes, "Maximum bytes of queued sealed messages")
 	mailboxMaxTarget := flag.Int64("mailbox-max-target-bytes", defaultMailboxMaxTargetBytes, "Maximum bytes of queued sealed messages per target device (0 = default 4 MiB)")

@@ -315,3 +315,35 @@ func (m *Mailbox) evictOldestLocked() bool {
 	}
 	return true
 }
+
+// MailboxStatus is what a sender may learn about a queue it filled. It carries
+// routing metadata only: counts, bytes, and when the oldest entry expires. The
+// relay still cannot open an envelope, so this exposes nothing about what was
+// queued, and no sender id, because the relay never stored one.
+type MailboxStatus struct {
+	Target          string `json:"target"`
+	Entries         int    `json:"entries"`
+	Bytes           int64  `json:"bytes"`
+	OldestExpiresMs int64  `json:"oldest_expires_ms"`
+	TTLSeconds      int64  `json:"ttl_seconds"`
+}
+
+// Status reports the queue for one target, pruning expired entries first so a
+// caller never sees a count it cannot actually collect.
+func (m *Mailbox) Status(target string) MailboxStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneLocked()
+	status := MailboxStatus{
+		Target:     target,
+		TTLSeconds: int64(m.ttl / time.Second),
+	}
+	for _, entry := range m.entries[target] {
+		status.Entries++
+		status.Bytes += int64(len(entry.data))
+		if status.OldestExpiresMs == 0 || entry.expires.UnixMilli() < status.OldestExpiresMs {
+			status.OldestExpiresMs = entry.expires.UnixMilli()
+		}
+	}
+	return status
+}
