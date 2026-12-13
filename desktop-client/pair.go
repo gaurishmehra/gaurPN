@@ -6,15 +6,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
-type pairConfig struct {
-	DeviceName   string `json:"device_name,omitempty"`
-	RelayAddr    string `json:"relay_address,omitempty"`
-	ClusterToken string `json:"cluster_token,omitempty"`
-	DownloadDir  string `json:"download_dir,omitempty"`
-}
+// pairTokenPattern is the shape `gaur-relay -init` produces: 32 random bytes
+// hex-encoded. Pairing is the one command allowed to replace the cluster key,
+// so it has to refuse anything that is not unmistakably that key — a
+// mistyped or truncated URI must fail loudly rather than silently destroy a
+// working cluster. Measured: `pair "gaur://pair?token=garbage"` accepted the
+// token and cut the cluster off, because nothing checked the shape.
+var pairTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // runPair consumes a gaur://pair URI printed by `gaur-relay -init`. The token
 // goes to the 0600 key file, never into config.json or logs.
@@ -31,6 +33,10 @@ func runPair(cfg Config, uri string) error {
 	if token == "" {
 		return fmt.Errorf("pairing URI has no token")
 	}
+	if !pairTokenPattern.MatchString(token) {
+		return fmt.Errorf(
+			"pairing token is not a cluster key (want 64 lowercase hex characters); refusing to overwrite the existing one")
+	}
 	relay := strings.TrimSpace(q.Get("relay"))
 
 	if dir := filepath.Dir(cfg.TokenFile); dir != "" && dir != "." {
@@ -44,16 +50,22 @@ func runPair(cfg Config, uri string) error {
 	_ = os.Chmod(cfg.TokenFile, 0o600)
 
 	confPath := defaultConfigFile()
-	conf := pairConfig{}
+	// Read the config as a bag of fields, not a struct. Pairing owns exactly
+	// two of them (relay_address, and clearing cluster_token); everything else
+	// — an access key, a relay-link mode, a browse root — belongs to other
+	// commands and must survive. Rewriting from a struct dropped every unknown
+	// field, which is how pairing erased a configured access key and cut the
+	// desktop off the relay.
+	conf := map[string]interface{}{}
 	if data, err := os.ReadFile(confPath); err == nil {
 		_ = json.Unmarshal(data, &conf)
 	}
 	if relay != "" {
-		conf.RelayAddr = relay
+		conf["relay_address"] = relay
 	}
 	// The token belongs in the key file, not in a config that users may copy
 	// around or paste into an issue.
-	conf.ClusterToken = ""
+	delete(conf, "cluster_token")
 
 	data, err := json.MarshalIndent(conf, "", "  ")
 	if err != nil {
@@ -67,7 +79,7 @@ func runPair(cfg Config, uri string) error {
 	}
 	_ = os.Chmod(confPath, 0o600)
 
-	fmt.Printf("Paired with relay %s\n", conf.RelayAddr)
+	fmt.Printf("Paired with relay %s\n", conf["relay_address"])
 	fmt.Printf("Token written to %s (mode 0600)\n", cfg.TokenFile)
 	return nil
 }

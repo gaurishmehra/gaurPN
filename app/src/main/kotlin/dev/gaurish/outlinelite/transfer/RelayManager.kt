@@ -115,6 +115,15 @@ object RelayManager {
 
     /** One listing round trip; a lost reply becomes a retryable UI error. */
     private const val BROWSE_TIMEOUT_MS = 10_000L
+
+    /**
+     * One command round trip. The target's own per-entry timeout is up to
+     * 120 s, but the default entry finishes in seconds; this bound is for the
+     * reply frame, not for the script. A long script answers `timeout` from
+     * the target instead of leaving the phone waiting.
+     */
+    private const val COMMAND_TIMEOUT_MS = 15_000L
+
     private val URL_REGEX = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE)
 
     /**
@@ -219,6 +228,9 @@ object RelayManager {
 
     private val pendingAccepts = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val pendingCompletes = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+
+    /** Command requests this phone sent and is still waiting on. */
+    private val pendingCommandReplies = ConcurrentHashMap<String, PendingCommand>()
 
     /** Duplicate suppression for request payloads. */
     private val requestDeduper = RequestDeduper()
@@ -1492,6 +1504,12 @@ object RelayManager {
                 handleBrowseListing(inner)
                 return
             }
+            "command_result" -> {
+                // Addressed by requester_id like a listing, and only useful
+                // to a request this phone still has open.
+                handleCommandResult(inner)
+                return
+            }
             "fetch" -> {
                 handleIncomingFetch(context, peerCryptoKey, inner)
                 return
@@ -2553,6 +2571,161 @@ object RelayManager {
         // not.
         val pending = pendingBrowseListings.take(listing.requestId, listing.path) ?: return
         pending.deferred.complete(listing)
+    }
+
+    // ------------------------------------------------------ peer screenshots
+
+    /**
+     * Asks a desktop for a screenshot.
+     *
+     * The picture comes back as an ordinary sealed file offer, so this only
+     * has to send the request: the receive path already decrypts, saves and
+     * notifies. Returns the request id so the screen can correlate a decline,
+     * or null when the frame never left the phone.
+     *
+     * The desktop answers only for a device it has explicitly trusted, the
+     * same boundary browse, fetch and command use. That is the desktop's
+     * whole screen, so a weaker gate would be wrong.
+     */
+    internal suspend fun requestPeerScreenshot(
+        context: Context,
+        target: ClusterPeer,
+    ): String? {
+        if (!RelayConnection.isConnected) return null
+        val token = KeyRepository.getClusterToken(context)
+        if (token.isBlank()) return null
+        val (_, peerCryptoKey) = Crypto.deriveSubKeys(token)
+
+        val now = System.currentTimeMillis()
+        val requestId = ClusterCrypto.newRequestId()
+        val expiresTs = now + RequestCodec.REQUEST_TTL_MS
+        val grant = ClusterCrypto.computeRequestGrant(
+            peerCryptoKey, requestId, deviceId, target.id, expiresTs,
+        )
+        val inner = RequestCodec.buildRequest(
+            requestId = requestId,
+            requesterId = deviceId,
+            originId = deviceId,
+            requesterName = KeyRepository.getDeviceName(context),
+            targetId = target.id,
+            kind = RequestKind.SCREENSHOT,
+            expiresTs = expiresTs,
+            grant = grant,
+            ts = now,
+        )
+        return if (sendSealed(context, target.id, "request", inner)) requestId else null
+    }
+
+    // ------------------------------------------------------- remote commands
+
+    /**
+     * One in-flight command request. A catalogue request fills [catalog] and
+     * a run request fills [outcome]; keeping both slots means the reply
+     * handler needs no unchecked cast to decide which one to complete.
+     */
+    private class PendingCommand {
+        var catalog: CompletableDeferred<RemoteCommand.Catalog>? = null
+        var outcome: CompletableDeferred<RemoteCommand.Outcome>? = null
+    }
+
+    /**
+     * Asks a desktop for the commands it is willing to run.
+     *
+     * Returns null when the request never left the phone, was refused, or the
+     * target did not answer in time. A refusal and a timeout are the same
+     * thing to the screen: there is no list to show.
+     */
+    internal suspend fun requestCommandCatalog(
+        context: Context,
+        target: ClusterPeer,
+    ): RemoteCommand.Catalog? {
+        if (!RelayConnection.isConnected) return null
+        val pending = PendingCommand()
+        val deferred = CompletableDeferred<RemoteCommand.Catalog>()
+        pending.catalog = deferred
+        val requestId = sendCommandFrame(context, target, RemoteCommand.OP_LIST, null, pending)
+            ?: return null
+        return try {
+            withTimeoutOrNull(COMMAND_TIMEOUT_MS) { deferred.await() }
+        } finally {
+            pendingCommandReplies.remove(requestId)
+        }
+    }
+
+    /**
+     * Asks a desktop to run one allowlisted command. The name is validated
+     * here as well as on the target: a request built from a malformed name
+     * would be refused remotely anyway, and this keeps the local state
+     * honest.
+     */
+    internal suspend fun runRemoteCommand(
+        context: Context,
+        target: ClusterPeer,
+        name: String,
+    ): RemoteCommand.Outcome? {
+        if (!RelayConnection.isConnected) return null
+        if (!RemoteCommand.isCommandName(name)) return null
+        val pending = PendingCommand()
+        val deferred = CompletableDeferred<RemoteCommand.Outcome>()
+        pending.outcome = deferred
+        val requestId = sendCommandFrame(
+            context, target, RemoteCommand.OP_RUN, name, pending,
+        ) ?: return null
+        return try {
+            withTimeoutOrNull(COMMAND_TIMEOUT_MS) { deferred.await() }
+        } finally {
+            pendingCommandReplies.remove(requestId)
+        }
+    }
+
+    /**
+     * Sends one command frame and registers the reply slot before the write,
+     * so a fast answer cannot beat the map. Returns the request id, or null
+     * when the frame never left the phone.
+     */
+    private suspend fun sendCommandFrame(
+        context: Context,
+        target: ClusterPeer,
+        op: String,
+        name: String?,
+        pending: PendingCommand,
+    ): String? {
+        val requestId = ClusterCrypto.newRequestId()
+        val inner = RemoteCommand.buildRequest(
+            requestId = requestId,
+            requesterId = deviceId,
+            originId = deviceId,
+            requesterName = KeyRepository.getDeviceName(context),
+            targetId = target.id,
+            op = op,
+            ts = System.currentTimeMillis(),
+            name = name,
+            args = null,
+        )
+        pendingCommandReplies[requestId] = pending
+        if (!sendSealed(context, target.id, "command", inner)) {
+            pendingCommandReplies.remove(requestId)
+            return null
+        }
+        return requestId
+    }
+
+    private fun handleCommandResult(inner: JSONObject) {
+        val requestId = inner.optString("request_id")
+        val pending = pendingCommandReplies[requestId] ?: return
+        when (val parsed = RemoteCommand.parseResult(inner)) {
+            is RemoteCommand.Catalog -> {
+                pendingCommandReplies.remove(requestId)
+                pending.catalog?.complete(parsed)
+            }
+            is RemoteCommand.Outcome -> {
+                pendingCommandReplies.remove(requestId)
+                pending.outcome?.complete(parsed)
+            }
+            // A malformed reply leaves the entry for the requester's timeout
+            // to clear, so a later valid frame for the same id still lands.
+            else -> return
+        }
     }
 
     /**

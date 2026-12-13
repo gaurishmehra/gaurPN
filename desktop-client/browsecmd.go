@@ -161,6 +161,12 @@ func openRequesterSession(cfg Config, targetQuery string) (*requesterSession, er
 	}, nil
 }
 
+// close ends the session.
+//
+// Not a graceful drain: a session can have a concurrent reader (the camera
+// streams while its WebSocket pump runs), and a second ReadMessage on a gorilla
+// connection is both a protocol violation and a data race. Fire-and-forget
+// callers that own the only reader drain explicitly instead; see runMediaCommand.
 func (r *requesterSession) close() { _ = r.client.Close() }
 
 // baseInner is the common requester envelope payload. origin_id is optional:

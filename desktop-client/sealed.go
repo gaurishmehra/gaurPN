@@ -173,7 +173,9 @@ func runSendV3(cfg Config, targets []string, filePaths []string, offline, openRe
 	if err != nil {
 		return fmt.Errorf("cannot connect to relay at %s: %w", cfg.RelayAddr, err)
 	}
-	defer conn.Close()
+	// This socket carries offers and then ends, so the close has to be
+	// graceful: see drainAndClose.
+	defer drainAndClose(conn)
 	client := &wsClient{conn: conn}
 
 	if len(targets) == 0 {
@@ -403,6 +405,17 @@ func handleIncomingSealed(
 		return
 	case "fetch":
 		go handleIncomingFetch(cfg, peerCryptoKey, client, inner)
+		return
+	case "command":
+		// Also addressed by requester_id, not sender_id, and also gated on
+		// trust inside its own handler.
+		go handleIncomingCommand(cfg, peerCryptoKey, client, inner)
+		return
+	case "screenshot":
+		// The mirror of `gaur-share screenshot`: a trusted device asks this
+		// desktop for a capture. Requester-addressed like browse, with the
+		// trust gate in the handler.
+		go handleIncomingScreenshot(cfg, peerCryptoKey, client, inner)
 		return
 	case "request":
 		handleLegacyRequest(peerCryptoKey, client, inner)

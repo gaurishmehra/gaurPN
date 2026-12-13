@@ -192,6 +192,7 @@ fun LanAccessRow(
 fun ClusterSharingSection(
     onOpenSettings: () -> Unit,
     onBrowsePeer: (ClusterPeer) -> Unit,
+    onRemoteCommands: (ClusterPeer) -> Unit,
     onOpenCameraPreview: () -> Unit,
     modifier: Modifier = Modifier,
     embedded: Boolean = false,
@@ -346,6 +347,7 @@ fun ClusterSharingSection(
                                             // non-destructive request; the old
                                             // confirm step only added friction.
                                             onBrowseClick = { onBrowsePeer(peer) },
+                                            onCommandsClick = { onRemoteCommands(peer) },
                                             onViewCamera = if (
                                                 cameraSession.phase != CameraSessionPhase.IDLE &&
                                                 cameraSession.requesterOriginId == peer.id
@@ -610,6 +612,7 @@ private fun PeerRow(
     actionLabel: String = "Send",
     onSendClick: () -> Unit,
     onBrowseClick: (() -> Unit)? = null,
+    onCommandsClick: (() -> Unit)? = null,
     onViewCamera: (() -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -694,6 +697,25 @@ private fun PeerRow(
         // Two explicit actions, two different weights. Browse is a quiet icon
         // that opens the file tree; Send is the labelled control. Making both
         // buttons compete made neither read as the primary action.
+        // Commands is quiet like Browse: it runs one allowlisted script on the
+        // peer, which is a deliberate act, not the row's default.
+        if (onCommandsClick != null) {
+            IconButton(
+                onClick = {
+                    haptics.select()
+                    onCommandsClick()
+                },
+                modifier = Modifier.semantics {
+                    contentDescription = "Run a command on ${peer.name}"
+                },
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_terminal),
+                    contentDescription = null,
+                    tint = scheme.onSurfaceVariant,
+                )
+            }
+        }
         if (onBrowseClick != null) {
             IconButton(
                 onClick = {

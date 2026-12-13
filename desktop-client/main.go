@@ -64,6 +64,8 @@ func main() {
 		fmt.Println("  gaur-share send --all <file|dir>...          Upload once, send to every online device")
 		fmt.Println("  gaur-share send --offline <device> <file>... Queue for a device that may be offline")
 		fmt.Println("  gaur-share send --to <id,id> <file>...       Send to specific device IDs")
+		fmt.Println("  gaur-share pending <device-id>              What the relay still holds for a device")
+		fmt.Println("  gaur-share doctor                           Check this machine's config, token, link and tools")
 		fmt.Println("  gaur-share browse <device> [path] [--json]  List files a device shares")
 		fmt.Println("  gaur-share fetch <device> <path> [path...]  Fetch files from a device")
 		fmt.Println("  gaur-share screenshot <device>              Ask a device for a screenshot")
@@ -75,6 +77,8 @@ func main() {
 		fmt.Println("  gaur-share ask <device> <reason...>         Ask a device to approve an action")
 		fmt.Println("  gaur-share cam [--loopback /dev/videoN] [--player <cmd>] <device>  Stream a device's camera")
 		fmt.Println("  gaur-share open <device> <url|file|pkg>     Open a URL, file, or app on a device")
+		fmt.Println("  gaur-share media <device> <command> [v]     Control a device's playback (play/pause/next/volume)")
+		fmt.Println("  gaur-share commands [--check]               List the commands this desktop will run for peers")
 		fmt.Println("  gaur-share trust <device>                   Trust a device by id or name")
 		fmt.Println("  gaur-share untrust <device>                 Revoke a trusted device")
 		fmt.Println("  gaur-share trusted                          List trusted devices and mode")
@@ -212,6 +216,45 @@ func main() {
 			log.Fatalf("Usage: gaur-share fetch <device> <path> [path...]")
 		}
 		if err := runFetch(cfg, fetchRest[0], fetchRest[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, "error: "+singleLineDisplayName(err.Error()))
+			os.Exit(1)
+		}
+	case "doctor":
+		if err := runDoctor(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "error: "+singleLineDisplayName(err.Error()))
+			os.Exit(1)
+		}
+	case "pending":
+		if len(args) != 2 {
+			log.Fatalf("Usage: gaur-share pending <device-id>")
+		}
+		if err := runPending(cfg, args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, "error: "+singleLineDisplayName(err.Error()))
+			os.Exit(1)
+		}
+	case "media":
+		mediaFlags := flag.NewFlagSet("media", flag.ExitOnError)
+		head, tail := splitDoubleDash(args[1:])
+		if err := mediaFlags.Parse(head); err != nil {
+			log.Fatalf("[FATAL] %v", err)
+		}
+		rest := append(append([]string(nil), mediaFlags.Args()...), tail...)
+		if len(rest) < 2 {
+			log.Fatalf("Usage: gaur-share media <device> <command> [value]")
+		}
+		value := ""
+		if len(rest) >= 3 {
+			value = rest[2]
+		}
+		if err := runMediaCommand(cfg, rest[0], rest[1], value); err != nil {
+			fmt.Fprintln(os.Stderr, "error: "+singleLineDisplayName(err.Error()))
+			os.Exit(1)
+		}
+	case "commands":
+		cmdFlags := flag.NewFlagSet("commands", flag.ExitOnError)
+		checkOnly := cmdFlags.Bool("check", false, "Validate the allowlist and exit non-zero on any problem")
+		_ = cmdFlags.Parse(args[1:])
+		if err := runCommandsCommand(*checkOnly); err != nil {
 			fmt.Fprintln(os.Stderr, "error: "+singleLineDisplayName(err.Error()))
 			os.Exit(1)
 		}

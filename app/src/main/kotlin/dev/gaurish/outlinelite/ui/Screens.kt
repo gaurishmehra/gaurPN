@@ -19,6 +19,7 @@ object Screens {
     const val SERVERS = 11
     const val CAMERA = 12
     const val CAMERA_PREVIEW = 13
+    const val COMMANDS = 14
 
     val ALL = listOf(
         HOME, SETTINGS, SPLIT_TUNNEL, HISTORY, TRUSTED_DEVICES,

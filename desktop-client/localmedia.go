@@ -94,7 +94,14 @@ type localMediaState struct {
 	CanSeek     bool
 	Artwork     string
 	ArtworkHash string
-	TrackID     dbus.ObjectPath
+	// ArtworkURL is the player's mpris:artUrl. The change detector keys on
+	// this rather than on the hash: the hash is derived by reading a file
+	// that a player may be rewriting, so a transient read error flips it to
+	// empty and back, and every flip republished the whole state (and the
+	// phone repainted its media session). The URL is what the player
+	// actually told us, so it only changes when the track does.
+	ArtworkURL string
+	TrackID    dbus.ObjectPath
 }
 
 // LocalMediaWatcher observes local MPRIS players and mirrors the active one
@@ -267,7 +274,7 @@ func (w *LocalMediaWatcher) Refresh() {
 
 	signature := strings.Join([]string{
 		active.BusName, active.Title, active.Artist, active.Album,
-		boolString(active.Playing), active.ArtworkHash,
+		boolString(active.Playing), active.ArtworkURL,
 	}, "\x00")
 	w.mu.Lock()
 	if signature == w.lastSig {
@@ -335,7 +342,8 @@ func (w *LocalMediaWatcher) readPlayer(busName string) (*localMediaState, error)
 	if state.Rate <= 0 {
 		state.Rate = 1.0
 	}
-	state.Artwork, state.ArtworkHash = artworkFromURL(variantString(metadata["mpris:artUrl"]))
+	state.ArtworkURL = variantString(metadata["mpris:artUrl"])
+	state.Artwork, state.ArtworkHash = cachedArtworkFromURL(state.ArtworkURL)
 	return state, nil
 }
 
@@ -499,4 +507,51 @@ func artworkFromURL(rawURL string) (string, string) {
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:8])
 	return base64.StdEncoding.EncodeToString(data), hash
+}
+
+// artworkCache remembers the last read per URL. MPRIS players emit a
+// PropertiesChanged for the playback position many times a second, and each
+// one refreshes the whole state; without this cache that means reading and
+// base64-encoding up to 128 KiB of artwork for every position update, on
+// every player. The cache is bounded because art URLs are per-track and a
+// long session would otherwise keep one entry per track played.
+var artworkCache = struct {
+	mu      sync.Mutex
+	entries map[string]artworkEntry
+}{entries: map[string]artworkEntry{}}
+
+type artworkEntry struct {
+	art  string
+	hash string
+}
+
+const artworkCacheLimit = 16
+
+// cachedArtworkFromURL returns the same values artworkFromURL would, reading
+// the file at most once per URL. A failed read is cached too: a player that
+// points at a file it has not written yet would otherwise re-attempt the read
+// on every position tick.
+func cachedArtworkFromURL(rawURL string) (string, string) {
+	if rawURL == "" {
+		return "", ""
+	}
+	artworkCache.mu.Lock()
+	if entry, ok := artworkCache.entries[rawURL]; ok {
+		artworkCache.mu.Unlock()
+		return entry.art, entry.hash
+	}
+	artworkCache.mu.Unlock()
+
+	art, hash := artworkFromURL(rawURL)
+
+	artworkCache.mu.Lock()
+	if len(artworkCache.entries) >= artworkCacheLimit {
+		for key := range artworkCache.entries {
+			delete(artworkCache.entries, key)
+			break
+		}
+	}
+	artworkCache.entries[rawURL] = artworkEntry{art: art, hash: hash}
+	artworkCache.mu.Unlock()
+	return art, hash
 }

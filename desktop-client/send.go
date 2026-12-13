@@ -163,7 +163,11 @@ func runSendText(cfg Config, targetQuery, text string) {
 	if err != nil {
 		log.Fatalf("[FATAL] Could not connect to relay: %v", err)
 	}
-	defer conn.Close()
+	// A text share is one frame and then done, so it must drain before closing:
+	// a bare Close in the same tick can put a RST on the wire while the peer
+	// list is still unread, and the relay never forwards the message. See
+	// drainAndClose.
+	defer drainAndClose(conn)
 	client := &wsClient{conn: conn}
 
 	targetID, targetName, err := discoverTarget(conn, targetQuery)
@@ -257,7 +261,27 @@ func runSend(cfg Config, targetQuery string, filePaths []string, openRequested b
 
 	targetID, targetName, err := discoverTarget(conn, targetQuery)
 	if err != nil {
-		log.Fatalf("[FATAL] %v", err)
+		// Resolution runs against the relay's live peer list, so "no match"
+		// and "offline" are the same answer. When the query already is a
+		// device id, that answer is "offline", and the useful response is to
+		// queue instead of failing: the relay holds the sealed offer and the
+		// device picks it up when it reconnects. A query that is not an id
+		// cannot be queued, because the mailbox is keyed by id.
+		if isValidDeviceID(targetQuery) {
+			_ = conn.Close()
+			fmt.Printf("%s is offline; queueing for delivery when it reconnects\n",
+				singleLineDisplayName(targetQuery))
+			if queueErr := runSendV3(cfg, []string{targetQuery}, filePaths, true, openRequested); queueErr != nil {
+				log.Fatalf("[FATAL] %v", queueErr)
+			}
+			return
+		}
+		log.Fatalf("[FATAL] %v\n"+
+			"\nA device that is offline cannot be found by name. Queue the file for it instead:\n"+
+			"  gaur-share send --offline <device-id> %s\n"+
+			"The relay holds the sealed offer and the device picks it up when it reconnects.\n"+
+			"`gaur-share trusted` lists the ids of devices you have trusted.",
+			err, strings.Join(filePaths, " "))
 	}
 	targetName = singleLineDisplayName(targetName)
 	if targetName == "" {
@@ -275,8 +299,30 @@ func runSend(cfg Config, targetQuery string, filePaths []string, openRequested b
 		}
 		fmt.Printf("Sending %s (%.2f MB)...\n", label, float64(meta.Size)/(1024*1024))
 		if err := sendOne(cfg, conn, relayToken, peerCryptoKey, targetID, targetName, meta, batchID, i, len(metas)); err != nil {
-			notifyUser("Transfer Failed", fmt.Sprintf("Failed sending '%s': %v", meta.Name, err))
-			log.Fatalf("[FATAL] %v", err)
+			// The relay still listed the peer, so resolution succeeded, but it
+			// never answered the accept handshake: its network died and the
+			// relay has not noticed yet. Failing here loses the transfer, and
+			// this is exactly the case queueing exists for. Stage it instead.
+			//
+			// A file that already went through before the failure is offered
+			// again, and the receiver renames it rather than overwriting, so
+			// the worst case is a duplicate rather than a lost file.
+			fmt.Printf("%s stopped answering; queueing the rest for delivery when it reconnects\n",
+				singleLineDisplayName(targetName))
+			_ = conn.Close()
+			// The queued path identifies the sender by cfg.SenderID, and this
+			// cfg.DeviceID has already been rewritten to the throwaway
+			// send-<pid> socket id above. Passing it straight through offered
+			// the file as "send-231431", which the receiver correctly rejected
+			// as an untrusted sender while the mailbox had already drained.
+			// Restore the stable identity before queueing.
+			queuedCfg := cfg
+			queuedCfg.DeviceID = cfg.SenderID
+			if queueErr := runSendV3(queuedCfg, []string{targetID}, filePaths, true, openRequested); queueErr != nil {
+				notifyUser("Transfer Failed", fmt.Sprintf("Failed sending '%s': %v", meta.Name, err))
+				log.Fatalf("[FATAL] %v", err)
+			}
+			return
 		}
 		sentTotal += meta.Size
 	}

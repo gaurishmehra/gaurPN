@@ -54,6 +54,13 @@ object MediaSessionBridge {
     @Volatile
     private var enabled = false
 
+    /** Guards the one-line "this is disabled" notice. */
+    @Volatile
+    private var loggedDisabled = false
+
+    /** Commands already reported as unactionable for want of a session. */
+    private val loggedNoSession = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     private var manager: MediaSessionManager? = null
     private var component: ComponentName? = null
     private var activeListener: MediaSessionManager.OnActiveSessionsChangedListener? = null
@@ -302,12 +309,48 @@ object MediaSessionBridge {
     }
 
     fun handleCommand(context: Context, inner: JSONObject, ts: Long) {
-        if (!enabled) return
+        if (!enabled) {
+            // One line per process, not per command. A media command has no
+            // reply channel, so without this a disabled receiver is
+            // indistinguishable from a working one: the desktop prints "Sent"
+            // either way. Measured before this existed: volume commands
+            // reported success and produced no `MediaSessionBridge` activity at
+            // all, which had to be inferred from silence.
+            if (!loggedDisabled) {
+                loggedDisabled = true
+                Log.i(TAG, "Media sync is off; dropping media commands until it is enabled")
+            }
+            return
+        }
         // Media commands are ephemeral; a mailbox replay minutes later must
         // not pause or skip a track unexpectedly.
         if (System.currentTimeMillis() - ts > 30_000L) return
+        // Volume is a device-level control, not a transport control. It used to
+        // sit inside the same `when` as play/pause, behind a lookup that returns
+        // when no media session exists, so a phone with nothing playing silently
+        // ignored it. Measured: `gaur-share media <device> volume 0.85` reported
+        // success and the stream level did not move.
+        if (inner.optString("command") == "volume") {
+            val audio = context.getSystemService(AudioManager::class.java) ?: return
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (max <= 0) return
+            val level = (inner.optDouble("volume", 1.0).coerceIn(0.0, 1.0) * max).toInt()
+            runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0) }
+            return
+        }
+
         val sessionID = inner.optString("session_id")
-        val target = controllers[sessionID] ?: controller ?: return
+        val target = controllers[sessionID] ?: controller ?: run {
+            val command = inner.optString("command")
+            // Volume was handled above, so anything reaching here is a
+            // transport command, and with no session there is nothing to
+            // transport. Say it once per command so a script's failure is
+            // explainable.
+            if (loggedNoSession.add(command)) {
+                Log.i(TAG, "No media session for '$command'; nothing to control")
+            }
+            return
+        }
         val controls = target.transportControls ?: return
         when (inner.optString("command")) {
             "play" -> controls.play()
@@ -323,12 +366,6 @@ object MediaSessionBridge {
             "previous" -> controls.skipToPrevious()
             "stop" -> controls.stop()
             "seek" -> controls.seekTo(inner.optLong("position_ms", 0L))
-            "volume" -> {
-                val audio = context.getSystemService(AudioManager::class.java) ?: return
-                val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                val level = (inner.optDouble("volume", 1.0).coerceIn(0.0, 1.0) * max).toInt()
-                runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0) }
-            }
         }
     }
 }

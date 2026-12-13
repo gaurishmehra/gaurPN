@@ -92,6 +92,17 @@ func runUI(cfg Config, addr string, open bool) error {
 func newUIHandler(cfg Config, bind, token string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// An unknown /api/ path is a caller bug, not a page. Serving the app
+		// shell with a 200 would hand a script a page of HTML where it expects
+		// JSON, and the failure would surface as a parse error far from the
+		// typo. Measured: /api/status and /healthz both answered 200 with
+		// index.html.
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"unknown endpoint"}`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = io.WriteString(w, strings.ReplaceAll(uiHTML, uiTokenPlaceholder, token))

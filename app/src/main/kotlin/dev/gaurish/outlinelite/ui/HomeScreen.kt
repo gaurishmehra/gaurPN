@@ -131,6 +131,7 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onOpenHistory: () -> Unit,
     onBrowsePeer: (ClusterPeer) -> Unit,
+    onRemoteCommands: (ClusterPeer) -> Unit,
     onOpenCameraPreview: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -213,6 +214,7 @@ fun HomeScreen(
                             reconnecting = status.phase == TunnelPhase.RECONNECTING,
                             onOpenSettings = onOpenSettings,
                             onBrowsePeer = onBrowsePeer,
+                            onRemoteCommands = onRemoteCommands,
                             onOpenCameraPreview = onOpenCameraPreview,
                         )
                     }
@@ -290,6 +292,7 @@ fun HomeScreen(
                                 reconnecting = status.phase == TunnelPhase.RECONNECTING,
                                 onOpenSettings = onOpenSettings,
                                 onBrowsePeer = onBrowsePeer,
+                            onRemoteCommands = onRemoteCommands,
                                 onOpenCameraPreview = onOpenCameraPreview,
                             )
                         }
@@ -1072,6 +1075,7 @@ private fun DevicesSection(
     reconnecting: Boolean,
     onOpenSettings: () -> Unit,
     onBrowsePeer: (ClusterPeer) -> Unit,
+    onRemoteCommands: (ClusterPeer) -> Unit,
     onOpenCameraPreview: () -> Unit,
 ) {
     val peers by RelayManager.peers.collectAsStateWithLifecycle()
@@ -1106,6 +1110,7 @@ private fun DevicesSection(
                 ClusterSharingSection(
                     onOpenSettings = onOpenSettings,
                     onBrowsePeer = onBrowsePeer,
+                            onRemoteCommands = onRemoteCommands,
                     onOpenCameraPreview = onOpenCameraPreview,
                     embedded = true,
                     showHeader = false,

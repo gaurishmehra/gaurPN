@@ -98,6 +98,7 @@ import dev.gaurish.outlinelite.tunnel.TunnelPhase
 import dev.gaurish.outlinelite.tunnel.TunnelService
 import dev.gaurish.outlinelite.tunnel.TunnelState
 import dev.gaurish.outlinelite.ui.BrowseScreen
+import dev.gaurish.outlinelite.ui.RemoteCommandsScreen
 import dev.gaurish.outlinelite.ui.BrowseSort
 import dev.gaurish.outlinelite.ui.CameraPreviewScreen
 import dev.gaurish.outlinelite.ui.HistoryScreen
@@ -227,9 +228,13 @@ class MainActivity : ComponentActivity() {
                     var browseSort by rememberSaveable { mutableStateOf(BrowseSort.NAME) }
                     var browseAscending by rememberSaveable { mutableStateOf(true) }
                     var browsePeer by remember { mutableStateOf<ClusterPeer?>(null) }
-                    val displayedScreen =
-                        if (screen == Screens.BROWSE && browsePeer == null) Screens.HOME else screen
-                    val showNavigation = displayedScreen != Screens.BROWSE
+                    var commandsPeer by remember { mutableStateOf<ClusterPeer?>(null) }
+                    val missingPeer =
+                        (screen == Screens.BROWSE && browsePeer == null) ||
+                            (screen == Screens.COMMANDS && commandsPeer == null)
+                    val displayedScreen = if (missingPeer) Screens.HOME else screen
+                    val showNavigation =
+                        displayedScreen != Screens.BROWSE && displayedScreen != Screens.COMMANDS
                     val selectedTab = tabOf(displayedScreen)
                     val onSelectTab: (Int) -> Unit = { target ->
                         if (target == Screens.HISTORY) historyOrigin = Screens.HOME
@@ -281,6 +286,15 @@ class MainActivity : ComponentActivity() {
                                         browseSort = key
                                         browseAscending = asc
                                     },
+                                    onBack = { screen = Screens.HOME },
+                                )
+                            }
+                        }
+                        Screens.COMMANDS -> {
+                            val peer = commandsPeer
+                            if (peer != null) {
+                                RemoteCommandsScreen(
+                                    peer = peer,
                                     onBack = { screen = Screens.HOME },
                                 )
                             }
@@ -420,6 +434,10 @@ class MainActivity : ComponentActivity() {
                                 onBrowsePeer = { peer ->
                                     browsePeer = peer
                                     screen = Screens.BROWSE
+                                },
+                                onRemoteCommands = { peer ->
+                                    commandsPeer = peer
+                                    screen = Screens.COMMANDS
                                 },
                                 onOpenCameraPreview = { screen = Screens.CAMERA_PREVIEW },
                             )

@@ -38,7 +38,11 @@ func runNotify(
 	targetQuery, title, body, iconPath, appName, packageName string,
 ) {
 	cfg, client, peerCryptoKey := notifySession(cfg)
-	defer client.Close()
+	// A notification is fire-and-forget: it is written and the socket
+	// closes in the same tick, so a bare Close can put a RST on the wire
+	// and the relay never reads the frame. It worked by luck before,
+	// depending on whether the peer-list broadcast was still unread.
+	defer drainAndClose(client.conn)
 
 	targetID, targetName, err := discoverTarget(client.conn, targetQuery)
 	if err != nil {
@@ -71,7 +75,11 @@ func runNotifyAll(
 	title, body, iconPath, appName, packageName string,
 ) {
 	cfg, client, peerCryptoKey := notifySession(cfg)
-	defer client.Close()
+	// A notification is fire-and-forget: it is written and the socket
+	// closes in the same tick, so a bare Close can put a RST on the wire
+	// and the relay never reads the frame. It worked by luck before,
+	// depending on whether the peer-list broadcast was still unread.
+	defer drainAndClose(client.conn)
 
 	targets := onlinePeerIDs(client.conn, cfg.DeviceID, cfg.SenderID)
 	if len(targets) == 0 {
