@@ -200,10 +200,13 @@ const (
 	// at its own pace.
 	pipeBufferSize = 2 << 20
 	// lowLatencyPipeBufferSize is the staged-video budget of a flush=1
-	// session: small enough that backpressure reaches the sender within a
-	// few hundred milliseconds at stream bitrates, so the phone's adaptive
-	// ladder reacts before the viewer's delay grows.
-	lowLatencyPipeBufferSize = 256 * 1024
+	// session. Every byte staged here is a byte the viewer has not seen yet,
+	// so the buffer is a latency floor, not a comfort: at the 8 Mbps high
+	// tier 256 KiB held 262 ms of video, and at the 3.5 Mbps balanced tier
+	// it held 600 ms. 64 KiB is about two 1080p frames, which still absorbs
+	// jitter while handing the phone's adaptive ladder its backpressure
+	// signal in tens of milliseconds instead of hundreds.
+	lowLatencyPipeBufferSize = 64 * 1024
 	// pipeIdleTimeout is how long a pipe session may move no bytes
 	// before the hub's sweep evicts it.
 	pipeIdleTimeout = 5 * time.Minute
@@ -242,10 +245,9 @@ func newPipeSession(transferID string, lowLatency bool) *PipeSession {
 	// A live camera receiver opts into flush=1 and gets a small buffer:
 	// a 2 MiB queue holds seconds of video, and seconds of staged video are
 	// seconds of glass-to-glass delay. The small buffer turns a slow
-	// receiver into backpressure within ~0.3 s at 8 Mbps, which the phone's
-	// adaptive bitrate ladder answers by dropping the encoder rate. File
-	// receivers keep the big buffer: a tail drain must not stall the sender
-	// on every hiccup.
+	// receiver into backpressure quickly, which the phone's adaptive bitrate
+	// ladder answers by dropping the encoder rate. File receivers keep the
+	// big buffer: a tail drain must not stall the sender on every hiccup.
 	bufferSize := pipeBufferSize
 	if lowLatency {
 		bufferSize = lowLatencyPipeBufferSize

@@ -629,7 +629,11 @@ func camDialFailure(err error, targetName string) error {
 // terminal error that ended the stream.
 type camFrameResult struct {
 	data []byte
-	err  error
+	// at is when the frame finished arriving and authenticating, which is the
+	// latest point the pipeline can be blamed for. Everything after this is
+	// the player.
+	at  time.Time
+	err error
 }
 
 // camPumpFrames decrypts every frame of the pipe body and forwards the
@@ -639,7 +643,7 @@ func camPumpFrames(ctx context.Context, body io.Reader, cam *camSession, ch chan
 	reader := newCamFrameReader(body, cam.frameKey, cam.sessionID)
 	for {
 		data, err := reader.next()
-		result := camFrameResult{data: data, err: err}
+		result := camFrameResult{data: data, at: time.Now(), err: err}
 		select {
 		case ch <- result:
 		case <-ctx.Done():
@@ -673,7 +677,12 @@ func camPumpStream(
 	controlsDead := &atomic.Bool{}
 	go camKeyLoop(os.Stdin, sess, cam, controlsDead)
 
-	frameCh := make(chan camFrameResult, 4)
+	// Two frames of slack. Every queued frame is a frame the viewer has not
+	// seen, so depth is delay: four was 133 ms at 30 fps. Two absorbs a
+	// scheduling hiccup without letting the queue become the latency. Dropping
+	// instead would corrupt the picture until the next 1 s IDR, so a short
+	// queue is the right shape here, not a lossy one.
+	frameCh := make(chan camFrameResult, 2)
 	go camPumpFrames(ctx, body, cam, frameCh)
 	playerCh := make(chan error, 1)
 	go func() { playerCh <- cmd.Wait() }()
@@ -682,6 +691,7 @@ func camPumpStream(
 	var frames int
 	var payload int64
 	playerGone := false
+	lat := &camLatency{}
 	stats := func() {
 		// Closing stdin is the player's own stream end: mpv and ffmpeg both
 		// exit on their own; anything that ignores EOF is killed after the
@@ -698,6 +708,9 @@ func camPumpStream(
 			}
 		}
 		fmt.Println(camStatsLine(frames, payload, time.Since(started)))
+		if line := lat.line(); line != "" {
+			fmt.Println(line)
+		}
 	}
 
 	for {
@@ -714,6 +727,7 @@ func camPumpStream(
 			}
 			frames++
 			payload += int64(len(res.data))
+			lat.arrive(res.at)
 			if _, err := stdin.Write(res.data); err != nil {
 				// The player went away (window closed). The phone notices
 				// through the relay as the receiver GET drops; nothing more
@@ -721,6 +735,7 @@ func camPumpStream(
 				stats()
 				return nil
 			}
+			lat.handoff(time.Since(res.at))
 		case <-playerCh:
 			playerGone = true
 			stats()
@@ -898,6 +913,12 @@ func camPlayerArgs(loopDev, playerOverride string) (camPlayer, error) {
 				"--demuxer-lavf-format=hevc",
 				"--demuxer-lavf-analyzeduration=0",
 				"--demuxer-lavf-probesize=4096",
+				// --no-cache turns off the stream cache but leaves the
+				// demuxer's own read-ahead, which is sized for playback
+				// rather than for a live view. Bound it: a live view has
+				// nothing to seek and nothing to read ahead for.
+				"--demuxer-max-bytes=64KiB",
+				"--demuxer-max-back-bytes=0",
 				"--hwdec=auto",
 				"-",
 			},
@@ -941,6 +962,96 @@ func startCamPlayer(player camPlayer) (*exec.Cmd, io.WriteCloser, error) {
 
 // camStatsLine is the short teardown summary: frames received (== decrypted),
 // wall-clock seconds of the stream, and the approximate plaintext bitrate.
+// camStallGap is the inter-frame gap that reads as a visible freeze at the
+// bitrates this stream runs at. A 30 fps stream delivers a frame every 33 ms;
+// anything over three frame times is the pipeline hiccuping, not the camera.
+const camStallGap = 100 * time.Millisecond
+
+// camLatencyWindow bounds the sample buffer. A long session produces
+// millions of frames and the interesting question is "how is it now", so the
+// window keeps the most recent samples and forgets the rest.
+const camLatencyWindow = 4096
+
+// camLatency measures the two things the desktop can honestly see: the gap
+// between frames arriving (the relay/pipe path plus the sender's encoder) and
+// the time from arrival to handing the bytes to the player (this end). The
+// phone belongs to the first number, the player to the second. True
+// glass-to-glass needs a timestamp inside the frame, which is a protocol
+// change, so it is deliberately not claimed here.
+type camLatency struct {
+	last     time.Time
+	frames   int
+	stalls   int
+	total    time.Duration
+	gaps     []time.Duration
+	handoffs []time.Duration
+}
+
+func (l *camLatency) arrive(at time.Time) {
+	if !l.last.IsZero() {
+		gap := at.Sub(l.last)
+		if gap > camStallGap {
+			l.stalls++
+		}
+		l.total += gap
+		l.gaps = appendSample(l.gaps, gap)
+	}
+	l.last = at
+	l.frames++
+}
+
+func (l *camLatency) handoff(d time.Duration) {
+	l.handoffs = appendSample(l.handoffs, d)
+}
+
+// line is empty until there are enough frames for a percentile to mean
+// anything, so a one-frame session prints no pipeline line at all.
+func (l *camLatency) line() string {
+	if len(l.gaps) < 2 {
+		return ""
+	}
+	gapP50, gapP95 := camPercentiles(l.gaps)
+	handP50, handP95 := camPercentiles(l.handoffs)
+	mean := time.Duration(0)
+	if l.frames > 1 {
+		mean = l.total / time.Duration(l.frames-1)
+	}
+	return fmt.Sprintf(
+		"pipeline: gap p50=%s p95=%s mean=%s · handoff p50=%s p95=%s · %d stalls (>%s)",
+		ms(gapP50), ms(gapP95), ms(mean), ms(handP50), ms(handP95), l.stalls, camStallGap,
+	)
+}
+
+func appendSample(window []time.Duration, d time.Duration) []time.Duration {
+	if len(window) < camLatencyWindow {
+		return append(window, d)
+	}
+	copy(window, window[1:])
+	window[len(window)-1] = d
+	return window
+}
+
+// camPercentiles returns p50 and p95, sorting a copy so the caller's window
+// keeps its insertion order.
+func camPercentiles(samples []time.Duration) (time.Duration, time.Duration) {
+	if len(samples) == 0 {
+		return 0, 0
+	}
+	sorted := append([]time.Duration(nil), samples...)
+	slices.Sort(sorted)
+	at := func(p float64) time.Duration {
+		idx := int(float64(len(sorted)-1) * p)
+		return sorted[idx]
+	}
+	return at(0.50), at(0.95)
+}
+
+// ms renders a duration at millisecond resolution, which is the scale these
+// numbers live at; sub-millisecond precision would just be noise.
+func ms(d time.Duration) string {
+	return fmt.Sprintf("%dms", d.Milliseconds())
+}
+
 func camStatsLine(frames int, payloadBytes int64, elapsed time.Duration) string {
 	secs := elapsed.Seconds()
 	bitrateSecs := secs

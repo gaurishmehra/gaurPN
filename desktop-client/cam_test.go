@@ -483,7 +483,9 @@ func TestCamPlayerCommandLines(t *testing.T) {
 			wantArgs: []string{
 				"--no-cache", "--profile=low-latency", "--untimed",
 				"--demuxer-lavf-format=hevc", "--demuxer-lavf-analyzeduration=0",
-				"--demuxer-lavf-probesize=4096", "--hwdec=auto", "-",
+				"--demuxer-lavf-probesize=4096",
+				"--demuxer-max-bytes=64KiB", "--demuxer-max-back-bytes=0",
+				"--hwdec=auto", "-",
 			},
 		},
 		{

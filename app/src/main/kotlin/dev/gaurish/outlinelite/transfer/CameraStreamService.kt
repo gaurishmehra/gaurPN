@@ -387,11 +387,13 @@ class CameraStreamService : Service() {
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
             )
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            // Realtime priority: the platform may otherwise schedule this
+            // encoder as non-realtime and let it queue frames for throughput,
+            // which on a live view is indistinguishable from lag.
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                // KEY_LATENCY is API 30: 1 tells the encoder to emit each
-                // frame as soon as it is coded instead of holding back a
-                // pipeline of frames. CBR, the 2 s i-frame cadence, and the
-                // B-frame ban stay as they were.
+                // KEY_LATENCY (API 30): 1 tells the encoder to emit each frame
+                // as soon as it is coded instead of holding back a pipeline.
                 setInteger(MediaFormat.KEY_LATENCY, 1)
             }
         }
@@ -692,7 +694,9 @@ class CameraStreamService : Service() {
             .header("X-Gaur-Token", token)
             .post(body)
             .build()
-        val call = RelayConnection.chunkClient.newCall(request)
+        // Live video gets its own socket: see LiveConnection for why sharing
+        // OkHttp's pool with the chunk transport stalled the stream.
+        val call = LiveConnection.client.newCall(request)
         writerCall = call
         writerJob = serviceScope.launch(Dispatchers.IO) {
             try {
@@ -1049,7 +1053,15 @@ class CameraStreamService : Service() {
         private const val FRAME_QUEUE_CAPACITY = 2
 
         /** HEVC i-frame cadence, seconds. */
-        private const val IFRAME_INTERVAL_SECONDS = 2
+        /**
+         * Keyframe cadence. This is integer seconds on Android, so 1 is the
+         * floor. It sets the recovery time after any loss: a dropped frame
+         * corrupts everything until the next IDR, so a 2 s cadence means up to
+         * two seconds of smeared picture after a single stall, while 1 s halves
+         * that at a negligible bitrate cost on a live stream that is already
+         * CBR.
+         */
+        private const val IFRAME_INTERVAL_SECONDS = 1
 
         /** The usual back sensor; only used if the bound camera reports none. */
         private const val DEFAULT_SENSOR_ORIENTATION = 90
