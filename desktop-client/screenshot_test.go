@@ -257,3 +257,88 @@ func TestCaptureScreenProducesAPNG(t *testing.T) {
 	}
 	t.Logf("captured %d bytes with %s", len(data), backend)
 }
+
+// sealRequestEnvelope seals a legacy "request" envelope around the given
+// inner payload — the shape runScreenshot and runCam produce on the wire.
+func sealRequestEnvelope(t *testing.T, inner map[string]interface{}) map[string]interface{} {
+	t.Helper()
+	envelope, err := sealEnvelope(flowPeerKey, flowDesktopID, "request", inner)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	return envelope
+}
+
+// channelSendStub replaces the sendScreenshot seam with a channel send so a
+// test can synchronize with the handler goroutine the sealed dispatch spawns,
+// without polling shared state (which would race under -race).
+func channelSendStub(t *testing.T) <-chan string {
+	t.Helper()
+	sent := make(chan string, 1)
+	previous := sendScreenshot
+	sendScreenshot = func(cfg Config, targetID, path string) error {
+		sent <- targetID
+		return nil
+	}
+	t.Cleanup(func() { sendScreenshot = previous })
+	return sent
+}
+
+// TestSealedDispatchRoutesScreenshotInnerKind pins the dispatch fix end to
+// end through handleIncomingSealed: a legacy "request" envelope whose inner
+// kind is "screenshot" — the shape runScreenshot puts on the wire — must
+// reach the trust-gated screenshot handler, not the legacy decline path.
+func TestSealedDispatchRoutesScreenshotInnerKind(t *testing.T) {
+	commandFlowFixture(t, "")
+	client, _, cleanup := commandHarness(t)
+	defer cleanup()
+	stubCapture(t, tinyPNG(), nil)
+	sent := channelSendStub(t)
+
+	inner := screenshotRequest(flowTrustedID)
+	inner["kind"] = "screenshot"
+	handleIncomingSealed(Config{DeviceID: flowDesktopID, Name: "Lilac"}, "", flowPeerKey, client, nil, nil,
+		sealRequestEnvelope(t, inner))
+
+	select {
+	case target := <-sent:
+		if target != flowTrustedID {
+			t.Fatalf("capture addressed to %q, want %q", target, flowTrustedID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a sealed request with inner kind screenshot must reach the screenshot handler")
+	}
+}
+
+// TestSealedDispatchDeclinesOtherLegacyRequestKinds pins the other half of
+// the dispatch fix: legacy "request" envelopes with any other inner kind
+// (camera, picker, or none) must still be declined "unsupported" and must
+// never reach the capture path.
+func TestSealedDispatchDeclinesOtherLegacyRequestKinds(t *testing.T) {
+	commandFlowFixture(t, "")
+	client, replies, cleanup := commandHarness(t)
+	defer cleanup()
+	stubCapture(t, tinyPNG(), nil)
+	sent := channelSendStub(t)
+
+	for _, kind := range []string{"camera", "picker", ""} {
+		inner := screenshotRequest(flowTrustedID)
+		if kind != "" {
+			inner["kind"] = kind
+		}
+		handleIncomingSealed(Config{DeviceID: flowDesktopID, Name: "Lilac"}, "", flowPeerKey, client, nil, nil,
+			sealRequestEnvelope(t, inner))
+		reply := awaitReply(t, replies)
+		if reply.Kind != "request_declined" {
+			t.Fatalf("inner kind %q: reply kind = %q, want request_declined", kind, reply.Kind)
+		}
+		if reason := reply.open(t)["reason"]; reason != "unsupported" {
+			t.Fatalf("inner kind %q: reason = %v, want unsupported", kind, reason)
+		}
+	}
+	select {
+	case target := <-sent:
+		t.Fatalf("a non-screenshot legacy request must not capture, got a send to %q", target)
+	case <-time.After(300 * time.Millisecond):
+	}
+}

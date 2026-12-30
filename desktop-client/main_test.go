@@ -429,6 +429,91 @@ func TestRunListJSONHappyPathUnchanged(t *testing.T) {
 	}
 }
 
+// TestRunListMarksSelfByStableIDOnly pins the self-identification fix on the
+// list path: two devices sharing one display name must not mark each other as
+// self, the stable-id entry must be self, and the ephemeral list connection
+// must still be skipped.
+func TestRunListMarksSelfByStableIDOnly(t *testing.T) {
+	f := newFakeRelay(t)
+	relayToken, _ := DeriveSubKeys(f.Token)
+
+	// Two peers that share the display name "Lilac"; one of them is this
+	// machine's stable device id.
+	for _, id := range []string{"desktop-1", "phone-2"} {
+		conn, err := connectWS(Config{RelayAddr: f.URL, DeviceID: id, Name: "Lilac"}, relayToken)
+		if err != nil {
+			t.Fatalf("connect %s: %v", id, err)
+		}
+		defer conn.Close()
+	}
+	waitFor(t, 5*time.Second, func() bool { return f.connects() >= 2 })
+
+	dir := t.TempDir()
+	cfg := Config{
+		RelayAddr: f.URL,
+		TokenFile: writeClusterToken(t, dir, f.Token),
+		DeviceID:  "desktop-1",
+		Name:      "Lilac",
+	}
+	var listErr error
+	out := captureStdout(func() {
+		listErr = runList(cfg, true)
+	})
+	if listErr != nil {
+		t.Fatalf("runList: %v", listErr)
+	}
+	var peers []JSONPeer
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &peers); err != nil {
+		t.Fatalf("stdout is not a JSON peers array: %q: %v", out, err)
+	}
+	byID := map[string]JSONPeer{}
+	for _, p := range peers {
+		byID[p.ID] = p
+	}
+	if self, ok := byID["desktop-1"]; !ok || !self.IsSelf {
+		t.Fatalf("the stable-id entry must be listed as self, got %+v (all: %s)", self, out)
+	}
+	other, ok := byID["phone-2"]
+	if !ok {
+		t.Fatalf("the same-named peer must be listed, got: %s", out)
+	}
+	if other.IsSelf {
+		t.Fatalf("a peer sharing the display name must not be marked self, got: %s", out)
+	}
+	if _, ok := byID[fmt.Sprintf("list-%d", os.Getpid())]; ok {
+		t.Fatalf("the ephemeral list connection must be skipped, got: %s", out)
+	}
+}
+
+// TestBuildPeerEntriesMarksSelfByStableIDOnly pins the daemon-side half of
+// the self-identification fix: is_self comes from the stable device id only,
+// never from a display-name match.
+func TestBuildPeerEntriesMarksSelfByStableIDOnly(t *testing.T) {
+	cfg := Config{DeviceID: "desktop-1", Name: "Lilac"}
+	peersRaw := []interface{}{
+		map[string]interface{}{"id": "desktop-1", "name": "Lilac"},
+		map[string]interface{}{"id": "phone-2", "name": "Lilac"},
+		map[string]interface{}{"id": "phone-3", "name": "Pixel"},
+	}
+	entries := buildPeerEntries(cfg, []byte("0123456789abcdef0123456789abcdef"), peersRaw, nil)
+	if len(entries) != 3 {
+		t.Fatalf("entries = %d, want 3", len(entries))
+	}
+	byID := map[string]peerFileEntry{}
+	for _, e := range entries {
+		byID[e.ID] = e
+	}
+	if !byID["desktop-1"].IsSelf {
+		t.Fatal("the stable-id entry must be self")
+	}
+	if byID["phone-2"].IsSelf {
+		t.Fatal("a peer sharing the display name must not be marked self")
+	}
+	if byID["phone-3"].IsSelf {
+		t.Fatal("a differently-named peer must not be marked self")
+	}
+}
+
 // TestRequestCommandRemovedExitCode runs the real main() in a child process
 // and pins the removed command's contract: a usage-error exit code of 2 and a
 // one-line hint pointing at browse/fetch and the UI.

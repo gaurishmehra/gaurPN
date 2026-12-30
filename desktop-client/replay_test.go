@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"fmt"
 	"testing"
 	"time"
@@ -99,38 +100,78 @@ func TestReplayGuardAllowsMissingMsgID(t *testing.T) {
 	}
 }
 
-func TestHandleIncomingTextDropsReplay(t *testing.T) {
-	peerKey := []byte("peer-key-material")
-	cfg := Config{DeviceID: "desktop-1"}
-	msgID := "text-replay-1"
-	// Record the id as if the message had already been delivered once.
-	replayGuard.Seen(msgID)
-
-	// The envelope is structurally valid but carries undecryptable bytes: the
-	// replay check must fire before decryption, so the garbage is never
-	// touched and the authentication-failure path is never reached. The
-	// stable sender identity is this device so the trust filter (which reads
-	// the developer's real config) cannot interfere with the test.
-	envelope := map[string]interface{}{
+// textEnvelope builds a legacy text_message envelope with an explicit msg_id
+// and plaintext, sealed the way runSendText seals it. sender_id is the
+// receiver's own id so the trust filter (which reads the user's real config)
+// cannot interfere; from_id carries the AAD-bound sender identity.
+func textEnvelope(t *testing.T, peerKey []byte, cfg Config, fromID, msgID string, ts int64, kind string, plaintext []byte) map[string]interface{} {
+	t.Helper()
+	nonce, err := RandomBytes(12)
+	if err != nil {
+		t.Fatalf("nonce: %v", err)
+	}
+	aad := []byte(fmt.Sprintf("text:%s:%s:%d:%s", fromID, msgID, ts, kind))
+	ciphertext, err := EncryptClipboard(DeriveTextKey(peerKey), nonce, plaintext, aad)
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	return map[string]interface{}{
 		"type":      "text_message",
 		"v":         float64(1),
 		"sender_id": cfg.DeviceID,
-		"from_id":   "phone-1",
+		"from_id":   fromID,
 		"from_name": "Pixel",
 		"msg_id":    msgID,
-		"ts":        float64(time.Now().UnixMilli()),
-		"kind":      "text",
-		"nonce":     "bm9uY2UtdGV4dC0x",
-		"data":      "aW52YWxpZA==",
+		"ts":        float64(ts),
+		"kind":      kind,
+		"nonce":     base64.StdEncoding.EncodeToString(nonce),
+		"data":      base64.StdEncoding.EncodeToString(ciphertext),
+	}
+}
+
+// TestHandleIncomingTextAuthenticatesBeforeDedup pins the replay-ordering
+// fix on the legacy text path: an unauthenticated frame must fail the seal
+// check without consuming its msg_id, a valid frame with that same id must
+// still be processed, and a replay of the valid frame must be dropped.
+func TestHandleIncomingTextAuthenticatesBeforeDedup(t *testing.T) {
+	peerKey := []byte("peer-key-material")
+	cfg := Config{DeviceID: "desktop-1"}
+	msgID := "text-poison-1"
+	now := time.Now().UnixMilli()
+
+	// An unauthenticated frame carrying msg_id fails authentication and must
+	// not reach the replay guard.
+	garbage := textEnvelope(t, peerKey, cfg, "phone-1", msgID, now, "text", []byte("hello"))
+	garbage["data"] = "aW52YWxpZA==" // valid base64, invalid ciphertext
+	out := captureLog(func() {
+		handleIncomingText(cfg, peerKey, garbage)
+	})
+	if !contains(out, "Authentication failed") {
+		t.Fatalf("an unauthenticated frame must fail authentication, got: %s", out)
+	}
+	if contains(out, "Dropped replayed") {
+		t.Fatalf("an unauthenticated frame must not reach the replay guard, got: %s", out)
 	}
 
-	out := captureLog(func() {
-		handleIncomingText(cfg, peerKey, envelope)
+	// A valid frame with the same msg_id is processed: the garbage frame did
+	// not poison the id. An empty plaintext exits applyIncomingText before
+	// any clipboard or notification side effect.
+	valid := textEnvelope(t, peerKey, cfg, "phone-1", msgID, now, "text", nil)
+	out = captureLog(func() {
+		handleIncomingText(cfg, peerKey, valid)
 	})
-	if want := "Dropped replayed text message"; !contains(out, want) {
-		t.Fatalf("expected %q in log, got: %s", want, out)
+	if !contains(out, "Rejecting invalid text message") {
+		t.Fatalf("a valid frame with an unpoisoned msg_id must reach the apply path, got: %s", out)
 	}
-	if contains(out, "Authentication failed") {
-		t.Fatalf("replay must be dropped before decryption: %s", out)
+	if contains(out, "Dropped replayed") {
+		t.Fatalf("the valid frame must not be dropped as a replay, got: %s", out)
+	}
+
+	// A replay of the valid frame is dropped as a duplicate.
+	out = captureLog(func() {
+		handleIncomingText(cfg, peerKey, valid)
+	})
+	if !contains(out, "Dropped replayed text message") {
+		t.Fatalf("a replayed valid frame must be dropped, got: %s", out)
 	}
 }

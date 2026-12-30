@@ -22,6 +22,30 @@ var notificationAppStopWords = map[string]struct{}{
 	"music":     {},
 }
 
+// notificationExactMatchKeys are app tokens that only ever match a process
+// name outright. Evolution's helpers (source registry, calendar and address
+// book factories, alarm notifier) are autostarted by the GNOME calendar and
+// the kernel truncates their comm to 15 characters, so a substring match on
+// "evolution" would read a background daemon as an open mail window and drop
+// every mail mirror for anyone who has ever used GNOME's calendar.
+var notificationExactMatchKeys = map[string]struct{}{
+	"evolution": {},
+}
+
+// desktopMailClients are the desktop processes that render mail in a window.
+// None of them shares a token with a phone mail app, and a phone can talk to
+// any of them, so every mail package below aliases to the whole list.
+var desktopMailClients = []string{
+	"geary",
+	"thunderbird",
+	"betterbird",
+	"evolution",
+	"kmail",
+	"kontact",
+	"claws-mail",
+	"mailspring",
+}
+
 // desktopClientAliases maps Android packages to desktop process names for
 // services whose Linux client ships under a different brand. The prefix match
 // covers variants such as WhatsApp Business (com.whatsapp.w4b).
@@ -30,11 +54,22 @@ var desktopClientAliases = []struct {
 	processes     []string
 }{
 	{packagePrefix: "com.whatsapp", processes: []string{"zapfast", "karere"}},
+	// Mail carries no shared token in either direction: "Gmail" is not
+	// "geary", and the package says nothing about which client holds the
+	// account. Any open mail window already shows the mailbox.
+	{packagePrefix: "com.google.android.gm", processes: desktopMailClients},              // Gmail
+	{packagePrefix: "com.microsoft.office.outlook", processes: desktopMailClients},       // Outlook
+	{packagePrefix: "com.samsung.android.email.provider", processes: desktopMailClients}, // Samsung Email
+	{packagePrefix: "com.android.email", processes: desktopMailClients},                  // AOSP Email
+	{packagePrefix: "com.fsck.k9", processes: desktopMailClients},                        // K-9 Mail
+	{packagePrefix: "net.thunderbird.android", processes: desktopMailClients},            // Thunderbird
+	{packagePrefix: "eu.faircode.email", processes: desktopMailClients},                  // FairEmail
+	{packagePrefix: "ch.protonmail.android", processes: desktopMailClients},              // Proton Mail
 }
 
-// desktopAliasesForPackage returns the rebranded desktop clients that speak
-// for an Android package. The comparison is case-insensitive because the
-// payload crosses the wire and only the sender controls its casing.
+// desktopAliasesForPackage returns the desktop clients that render an Android
+// app's content under a different name. The comparison is case-insensitive
+// because the payload crosses the wire and only the sender controls its casing.
 func desktopAliasesForPackage(pkg string) []string {
 	pkg = strings.ToLower(pkg)
 	for _, alias := range desktopClientAliases {
@@ -131,8 +166,8 @@ func notificationSourceKeys(app, pkg string) []string {
 		}
 		add(part)
 	}
-	// A rebranded desktop client (WhatsApp -> ZapFast/Karere) has no token in
-	// common with the Android label or package, so add it explicitly.
+	// A desktop client (WhatsApp -> ZapFast/Karere, Gmail -> geary) has no
+	// token in common with the Android label or package, so add it explicitly.
 	for _, alias := range desktopAliasesForPackage(pkg) {
 		add(alias)
 	}
@@ -142,10 +177,14 @@ func notificationSourceKeys(app, pkg string) []string {
 // processMatchesKey decides whether one process identity corresponds to an
 // app token. Exact matches are always trusted. Substring matches need a token
 // of at least five characters, so a short label such as "Work" cannot match
-// an unrelated "kworker" process.
+// an unrelated "kworker" process, and are refused outright for the tokens in
+// notificationExactMatchKeys.
 func processMatchesKey(proc, key string) bool {
 	if proc == key {
 		return true
+	}
+	if _, exact := notificationExactMatchKeys[key]; exact {
+		return false
 	}
 	return len(key) >= 5 && strings.Contains(proc, key)
 }

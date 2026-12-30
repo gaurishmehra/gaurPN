@@ -13,6 +13,22 @@ func withLocalProcesses(t *testing.T, names []string) {
 	t.Cleanup(func() { localProcessNames = old })
 }
 
+// normalizedMailClients is the alias list as notificationSourceKeys emits it,
+// so the expectations follow the table instead of restating it.
+func normalizedMailClients() []string {
+	out := make([]string, 0, len(desktopMailClients))
+	for _, name := range desktopMailClients {
+		out = append(out, normalizedProcessName(name))
+	}
+	return out
+}
+
+func joinKeys(prefix []string, rest []string) []string {
+	out := make([]string, 0, len(prefix)+len(rest))
+	out = append(out, prefix...)
+	return append(out, rest...)
+}
+
 func TestNotificationSourceKeys(t *testing.T) {
 	cases := []struct {
 		name string
@@ -29,8 +45,35 @@ func TestNotificationSourceKeys(t *testing.T) {
 		{
 			name: "generic package segments are dropped",
 			app:  "",
-			pkg:  "com.google.android.gm",
+			pkg:  "com.android.apps",
 			want: nil,
+		},
+		{
+			name: "gmail gains the desktop mail clients",
+			app:  "Gmail",
+			pkg:  "com.google.android.gm",
+			want: joinKeys([]string{"gmail"}, normalizedMailClients()),
+		},
+		{
+			name: "outlook keeps its label words and gains the mail clients",
+			app:  "Outlook",
+			pkg:  "com.microsoft.office.outlook",
+			want: joinKeys([]string{"outlook", "microsoft", "office"}, normalizedMailClients()),
+		},
+		{
+			name: "k-9 mail maps through its package alone",
+			app:  "",
+			pkg:  "com.fsck.k9",
+			want: joinKeys([]string{"fsck"}, normalizedMailClients()),
+		},
+		{
+			name: "thunderbird for android collapses onto one key",
+			app:  "Thunderbird",
+			pkg:  "net.thunderbird.android",
+			want: []string{
+				"thunderbird", "geary", "betterbird", "evolution",
+				"kmail", "kontact", "clawsmail", "mailspring",
+			},
 		},
 		{
 			name: "display name words are separate keys",
@@ -142,6 +185,57 @@ func TestNotificationAppRunning(t *testing.T) {
 			procs: []string{"karere"},
 			app:   "",
 			pkg:   "com.whatsapp.w4b",
+			want:  true,
+		},
+		{
+			name:  "geary running suppresses a gmail mirror",
+			procs: []string{"bash", "geary"},
+			app:   "Gmail",
+			pkg:   "com.google.android.gm",
+			want:  true,
+		},
+		{
+			name:  "thunderbird running suppresses an outlook mirror",
+			procs: []string{"thunderbird"},
+			app:   "Outlook",
+			pkg:   "com.microsoft.office.outlook",
+			want:  true,
+		},
+		{
+			name:  "evolution mail window suppresses a gmail mirror",
+			procs: []string{"evolution"},
+			app:   "Gmail",
+			pkg:   "com.google.android.gm",
+			want:  true,
+		},
+		{
+			name: "evolution background helpers are not an open mail window",
+			// These are the names ps really prints: the kernel truncates
+			// comm to 15 characters and the GNOME calendar autostarts them.
+			procs: []string{"evolution-sourc", "evolution-addre", "evolution-alarm"},
+			app:   "Gmail",
+			pkg:   "com.google.android.gm",
+			want:  false,
+		},
+		{
+			name:  "k-9 mail is suppressed by a desktop mail client",
+			procs: []string{"kmail"},
+			app:   "",
+			pkg:   "com.fsck.k9",
+			want:  true,
+		},
+		{
+			name:  "mail mirror survives with no mail client open",
+			procs: []string{"bash", "firefox", "code"},
+			app:   "Outlook",
+			pkg:   "com.microsoft.office.outlook",
+			want:  false,
+		},
+		{
+			name:  "windows outlook matches its own label without the alias",
+			procs: []string{"OUTLOOK.EXE", "explorer.exe"},
+			app:   "Outlook",
+			pkg:   "com.microsoft.office.outlook",
 			want:  true,
 		},
 		{

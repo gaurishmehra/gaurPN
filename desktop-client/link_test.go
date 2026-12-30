@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"net/http"
+	"testing"
+)
 
 func TestChooseRoute(t *testing.T) {
 	tests := []struct {
@@ -37,5 +40,31 @@ func TestChooseRoute(t *testing.T) {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestRelayClientsAreProxyFree pins the proxy fix: every relay-bound client
+// opts out of proxy environment variables, and the opt-out is a clone that
+// leaves the shared http.DefaultTransport untouched for the rest of the
+// process. (A behavioral http_proxy test would be unreliable here because
+// Go reads proxy environment once per process.)
+func TestRelayClientsAreProxyFree(t *testing.T) {
+	if relayDialer.Proxy != nil {
+		t.Fatal("relayDialer must not inherit DefaultDialer's proxy hook")
+	}
+	for name, client := range map[string]*http.Client{
+		"chunk": chunkHTTPClient,
+		"pipe":  pipeHTTPClient,
+	} {
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("%s client transport is %T, want *http.Transport", name, client.Transport)
+		}
+		if tr.Proxy != nil {
+			t.Fatalf("%s client transport must not honor proxy environment variables", name)
+		}
+	}
+	if http.DefaultTransport.(*http.Transport).Proxy == nil {
+		t.Fatal("http.DefaultTransport must keep its proxy hook; only the relay clients opt out")
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 )
@@ -148,10 +147,13 @@ func runList(cfg Config, asJSON bool) error {
 					pMap, _ := p.(map[string]interface{})
 					id, _ := pMap["id"].(string)
 					name, _ := pMap["name"].(string)
+					// Skip this command's own ephemeral list-<pid> connection;
+					// every other entry is compared against the stable device
+					// id, never the display name (two machines can share one).
 					if id == listCfg.DeviceID {
 						continue
 					}
-					isSelf := strings.EqualFold(name, cfg.Name)
+					isSelf := id == cfg.DeviceID
 					out = append(out, JSONPeer{
 						ID:     id,
 						Name:   name,
@@ -175,7 +177,7 @@ func runList(cfg Config, asJSON bool) error {
 				if id == listCfg.DeviceID {
 					continue
 				}
-				isSelf := strings.EqualFold(name, cfg.Name)
+				isSelf := id == cfg.DeviceID
 				status := "online"
 				if isSelf {
 					status = "online (this device)"

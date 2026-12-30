@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -156,12 +157,42 @@ const (
 	sealedOfferTimeout = 30 * time.Minute
 )
 
+var outgoingConnectionSequence uint64
+
+// outgoingConnectionID separates the stable device identity from the relay
+// socket identity. The relay evicts an older socket with the same device id,
+// so every invocation needs a unique suffix. Only the socket prefix is
+// truncated to the relay's 64-character limit; SenderID remains untouched.
+func outgoingConnectionID(stableID string, pid int, sequence uint64) string {
+	const maxRelayDeviceIDLength = 64
+	suffix := fmt.Sprintf("-out-%d-%d", pid, sequence)
+	prefixLength := maxRelayDeviceIDLength - len(suffix)
+	if len(stableID) > prefixLength {
+		stableID = stableID[:prefixLength]
+	}
+	return stableID + suffix
+}
+
+// nextOutgoingConnectionID returns a fresh socket id for one one-shot call.
+func nextOutgoingConnectionID(stableID string) string {
+	sequence := atomic.AddUint64(&outgoingConnectionSequence, 1)
+	return outgoingConnectionID(stableID, os.Getpid(), sequence)
+}
+
 // runSendV3 uploads each file once and sends a sealed offer to every target.
 // Targets are stable device ids; an offline target is served by the relay's
 // mailbox when it reconnects.
 func runSendV3(cfg Config, targets []string, filePaths []string, offline, openRequested bool) error {
-	cfg.SenderID = cfg.DeviceID
-	cfg.DeviceID = cfg.SenderID + "-out"
+	// A caller that already set SenderID keeps it: the legacy send path
+	// stores its stable device id there while the connection runs under a
+	// throwaway send-<pid> id, and the sealed offer must identify the
+	// stable device — offering under the ephemeral id gets the offer
+	// rejected as an untrusted sender after the mailbox has drained.
+	// Only derive SenderID from DeviceID when the caller supplied none.
+	if cfg.SenderID == "" {
+		cfg.SenderID = cfg.DeviceID
+	}
+	cfg.DeviceID = nextOutgoingConnectionID(cfg.SenderID)
 
 	token, err := loadToken(cfg.TokenFile)
 	if err != nil {
@@ -380,25 +411,32 @@ func handleIncomingSealed(
 			singleLineDisplayName(targetID), cfg.DeviceID)
 		return
 	}
-	// Replay protection: a duplicate msg_id is dropped, and command kinds
-	// (media_command) expire after their freshness window.
-	msgID := envelopeString(envelope, "msg_id")
-	kind := envelopeString(envelope, "kind")
-	if !replayGuard.Allow(kind, msgID, envelopeRelayTs(envelope)) {
-		log.Printf("[SEALED] Dropped replayed or expired %s envelope (msg_id=%s)", kind, msgID)
-		return
-	}
+	// Authenticate before deduplicating. The msg_id, kind, and ts are bound
+	// into the seal AAD, so only a successfully opened envelope may consume a
+	// replay-guard id or be judged for freshness: checking first would let
+	// unauthenticated frames poison ids (evicting real entries from the
+	// bounded guard) and would let the relay-controlled relay_ts — which is
+	// outside the AAD — stand in for the authenticity proof.
 	kind, inner, err := openSealed(peerCryptoKey, envelope)
 	if err != nil {
 		log.Printf("[SEALED] Could not open %v envelope: %v", envelope["kind"], err)
 		return
 	}
+	// Replay protection: a duplicate msg_id is dropped, and command kinds
+	// (media_command) expire after their freshness window. The timestamp is
+	// the authenticated outer ts, never the relay-stamped relay_ts.
+	msgID := envelopeString(envelope, "msg_id")
+	if !replayGuard.Allow(kind, msgID, envelopeInt64(envelope, "ts")) {
+		log.Printf("[SEALED] Dropped replayed or expired %s envelope (msg_id=%s)", kind, msgID)
+		return
+	}
 	// Browse and fetch carry requester_id/requester_name, not sender_id, so
 	// they must be dispatched before the generic sender gate. Their own trust,
 	// replay, and rate-limit checks live in the handlers. The legacy "request"
-	// kind (the old picker/screenshot quick action) has no sender_id either;
-	// it is answered with an immediate "unsupported" decline so an old client
-	// fails fast instead of waiting out its request timeout.
+	// kind has no sender_id either: its inner kind selects the handler (the
+	// screenshot mirror is served), and anything unrecognized is answered
+	// with an immediate "unsupported" decline so an old client fails fast
+	// instead of waiting out its request timeout.
 	switch kind {
 	case "browse":
 		go handleIncomingBrowse(cfg, peerCryptoKey, client, inner)
@@ -418,6 +456,16 @@ func handleIncomingSealed(
 		go handleIncomingScreenshot(cfg, peerCryptoKey, client, inner)
 		return
 	case "request":
+		// The legacy envelope kind carries request-shaped payloads whose
+		// inner kind selects the handler. The screenshot mirror rides it
+		// with inner kind "screenshot" — the same shape as the camera
+		// request — and is served by its own trust-gated handler; every
+		// other legacy request kind is declined "unsupported" so an old
+		// client fails fast instead of waiting out its request timeout.
+		if envelopeString(inner, "kind") == "screenshot" {
+			go handleIncomingScreenshot(cfg, peerCryptoKey, client, inner)
+			return
+		}
 		handleLegacyRequest(peerCryptoKey, client, inner)
 		return
 	}
@@ -578,7 +626,7 @@ func receiveSealedOfferFile(
 	// The same caps as the v2 path: chunk geometry is peer-supplied, and a
 	// bad combination could address outside the file or make the receiver
 	// hash a chunk count the sender never staged.
-	if !sealedOfferGeometryOK(fileSize, chunkSize, chunkCount, len(chunkHashes)) {
+	if !offerGeometryOK(fileSize, chunkSize, chunkCount, len(chunkHashes)) {
 		return "", fmt.Errorf("rejecting malformed offer from %s", senderID)
 	}
 
@@ -651,18 +699,21 @@ func receiveSealedOfferFile(
 	return finalPath, nil
 }
 
-// sealedOfferGeometryOK applies the v2 receive caps to a sealed v3 offer:
-// the chunk size must be exactly the pinned ChunkSize, the chunk count is
-// bounded, the manifest must have one hash per chunk, and the file size must
-// fit the chunks. An empty file is exactly (0 bytes, 0 chunks); a zero-byte
-// file with chunks, or a non-empty file with none, is malformed.
+// offerGeometryOK is the single chunk-geometry validator for both the legacy
+// v2 offer path and the sealed v3 offer path: the chunk size must be exactly
+// the pinned 1 MiB ChunkSize (every current sender offers it, and the receive
+// math is pinned to it), the chunk count is bounded, the manifest must have
+// one hash per chunk, and the file size must be exactly consistent with the
+// chunk count — an empty file is exactly (0 bytes, 0 chunks), and a non-empty
+// file has count = ceil(size/chunkSize). A zero-byte file with chunks, or a
+// non-empty file with none, is malformed.
 //
 // The lower bound on fileSize is what makes the requester's byte cap
 // meaningful: without it a sender could claim fileSize=1 while staging
 // 65536 chunks (64 GiB), and the receiver would download all of them before
 // the hash check. With the bound, the claimed size is within one chunk of the
 // actual size, so summing fileSize bounds the real download.
-func sealedOfferGeometryOK(fileSize int64, chunkSize, chunkCount, hashCount int) bool {
+func offerGeometryOK(fileSize int64, chunkSize, chunkCount, hashCount int) bool {
 	validEmpty := fileSize == 0 && chunkCount == 0
 	validNonEmpty := fileSize > 0 && chunkCount > 0
 	consistent := validEmpty

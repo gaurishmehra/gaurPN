@@ -75,8 +75,10 @@ type fakeRelay struct {
 	getIndices    []int
 	statusCalls   int
 	sealedTargets []string
+	sealedMail    [][]byte // raw sealed envelopes, for tests that open them
 	legacyTargets []string
 	wsConnects    int
+	wsDeviceIDs   []string
 	rejectPuts    bool
 }
 
@@ -155,6 +157,7 @@ func (f *fakeRelay) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	f.peers[deviceID] = peer
 	f.wsConnects++
+	f.wsDeviceIDs = append(f.wsDeviceIDs, deviceID)
 	f.mu.Unlock()
 
 	f.broadcastPeers()
@@ -238,6 +241,7 @@ func (f *fakeRelay) forward(kind, target string, message []byte) {
 	f.mu.Lock()
 	if kind == "sealed" {
 		f.sealedTargets = append(f.sealedTargets, target)
+		f.sealedMail = append(f.sealedMail, append([]byte(nil), message...))
 	} else {
 		f.legacyTargets = append(f.legacyTargets, target)
 	}
@@ -563,10 +567,27 @@ func (f *fakeRelay) sealedSnapshot() []string {
 	return append([]string(nil), f.sealedTargets...)
 }
 
+// sealedMailSnapshot returns the raw sealed envelopes the relay recorded.
+func (f *fakeRelay) sealedMailSnapshot() [][]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([][]byte, len(f.sealedMail))
+	for i, m := range f.sealedMail {
+		out[i] = append([]byte(nil), m...)
+	}
+	return out
+}
+
 func (f *fakeRelay) connects() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.wsConnects
+}
+
+func (f *fakeRelay) wsDeviceIDSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.wsDeviceIDs...)
 }
 
 func (f *fakeRelay) hasPeer(deviceID string) bool {
@@ -598,6 +619,7 @@ func (f *fakeRelay) resetRecording() {
 	f.getIndices = nil
 	f.statusCalls = 0
 	f.sealedTargets = nil
+	f.sealedMail = nil
 	f.legacyTargets = nil
 }
 
@@ -1168,5 +1190,186 @@ func TestDownloadChunksStagesPartOwnerOnly(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal(".part does not hold the downloaded payload")
+	}
+}
+
+// --- REL-9: queued offers keep the stable sender identity ---
+
+// openFirstSealedOffer returns the inner payload of the first sealed offer
+// the fake relay recorded, opened with the cluster peer key.
+func openFirstSealedOffer(t *testing.T, f *fakeRelay, peerKey []byte) map[string]interface{} {
+	t.Helper()
+	for _, raw := range f.sealedMailSnapshot() {
+		var envelope map[string]interface{}
+		if json.Unmarshal(raw, &envelope) != nil {
+			continue
+		}
+		kind, inner, err := openSealed(peerKey, envelope)
+		if err != nil || kind != "offer" {
+			continue
+		}
+		return inner
+	}
+	t.Fatal("no sealed offer recorded by the fake relay")
+	return nil
+}
+
+// TestRunSendV3PreservesExplicitSenderID pins the offline-queue identity fix
+// at the runSendV3 seam: when the caller already set SenderID — the legacy
+// send path keeps its stable id there while connecting under a throwaway
+// send-<pid> id — the sealed offer must identify the stable device, not the
+// ephemeral socket.
+func TestRunSendV3PreservesExplicitSenderID(t *testing.T) {
+	f := newFakeRelay(t)
+	_, peerKey := DeriveSubKeys(f.Token)
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "note.bin")
+	if err := os.WriteFile(src, bytes.Repeat([]byte("n"), 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The state runSend leaves on its offline-queue branch: DeviceID is the
+	// throwaway connection id, SenderID holds the stable identity.
+	cfg := Config{
+		RelayAddr: f.URL,
+		TokenFile: writeClusterToken(t, dir, f.Token),
+		DeviceID:  "send-4242",
+		SenderID:  "desktop-1",
+		Name:      "Desktop",
+	}
+	if err := runSendV3(cfg, []string{"phone-1"}, []string{src}, true, false); err != nil {
+		t.Fatalf("runSendV3: %v", err)
+	}
+
+	waitFor(t, 5*time.Second, func() bool { return len(f.sealedMailSnapshot()) >= 1 })
+	offer := openFirstSealedOffer(t, f, peerKey)
+	if got := envelopeString(offer, "sender_id"); got != "desktop-1" {
+		t.Fatalf("offer sender_id = %q, want the stable id desktop-1 (not the throwaway send-4242)", got)
+	}
+}
+
+// TestRunSendV3DerivesSenderIDWhenUnset pins the other callers: with no
+// explicit SenderID (the CLI send --all/--to/--offline paths and the fetch
+// subprocess), runSendV3 derives it from DeviceID exactly as before.
+func TestRunSendV3DerivesSenderIDWhenUnset(t *testing.T) {
+	f := newFakeRelay(t)
+	_, peerKey := DeriveSubKeys(f.Token)
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "note.bin")
+	if err := os.WriteFile(src, bytes.Repeat([]byte("n"), 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		RelayAddr: f.URL,
+		TokenFile: writeClusterToken(t, dir, f.Token),
+		DeviceID:  "desktop-1",
+		Name:      "Desktop",
+	}
+	if err := runSendV3(cfg, []string{"phone-1"}, []string{src}, false, false); err != nil {
+		t.Fatalf("runSendV3: %v", err)
+	}
+
+	waitFor(t, 5*time.Second, func() bool { return len(f.sealedMailSnapshot()) >= 1 })
+	offer := openFirstSealedOffer(t, f, peerKey)
+	if got := envelopeString(offer, "sender_id"); got != "desktop-1" {
+		t.Fatalf("offer sender_id = %q, want it derived from DeviceID desktop-1", got)
+	}
+}
+
+// TestRunSendOfflineQueueKeepsStableSenderID drives the real runSend offline
+// branch end to end: the target is a well-formed device id that is not
+// online, discovery fails, and the queued offer must still identify the
+// stable device — the bug this pins offered under the throwaway send-<pid>
+// id and was rejected as untrusted after the mailbox drained.
+func TestRunSendOfflineQueueKeepsStableSenderID(t *testing.T) {
+	f := newFakeRelay(t)
+	_, peerKey := DeriveSubKeys(f.Token)
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "note.bin")
+	if err := os.WriteFile(src, bytes.Repeat([]byte("n"), 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		RelayAddr: f.URL,
+		TokenFile: writeClusterToken(t, dir, f.Token),
+		DeviceID:  "desktop-1",
+		Name:      "Desktop",
+		InboxDir:  filepath.Join(dir, "inbox"),
+	}
+
+	// phone-9 is not online: discoverTarget fails and runSend takes its
+	// offline queue branch with DeviceID already rewritten to send-<pid>.
+	runSend(cfg, "phone-9", []string{src}, false)
+
+	waitFor(t, 5*time.Second, func() bool { return len(f.sealedMailSnapshot()) >= 1 })
+	offer := openFirstSealedOffer(t, f, peerKey)
+	if got := envelopeString(offer, "sender_id"); got != "desktop-1" {
+		t.Fatalf("queued offer sender_id = %q, want the stable id desktop-1", got)
+	}
+	if targets := f.sealedSnapshot(); len(targets) != 1 || targets[0] != "phone-9" {
+		t.Fatalf("sealed targets = %v, want [phone-9]", targets)
+	}
+}
+
+// TestRunSendV3ConnectionIDsAreUniqueAndBounded pins the other half of the
+// identity fix: preserving SenderID must not make concurrent sockets share a
+// relay identity and evict each other. The stable id stays intact in every
+// offer even when the socket prefix has to be truncated to the relay limit.
+func TestRunSendV3ConnectionIDsAreUniqueAndBounded(t *testing.T) {
+	f := newFakeRelay(t)
+	_, peerKey := DeriveSubKeys(f.Token)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "note.bin")
+	if err := os.WriteFile(src, bytes.Repeat([]byte("n"), 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stableID := strings.Repeat("d", 64)
+	cfg := Config{
+		RelayAddr: f.URL,
+		TokenFile: writeClusterToken(t, dir, f.Token),
+		DeviceID:  "send-4242",
+		SenderID:  stableID,
+		Name:      "Desktop",
+	}
+	for i := 0; i < 2; i++ {
+		if err := runSendV3(cfg, []string{"phone-1"}, []string{src}, true, false); err != nil {
+			t.Fatalf("runSendV3 call %d: %v", i+1, err)
+		}
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		return len(f.wsDeviceIDSnapshot()) >= 2 && len(f.sealedMailSnapshot()) >= 2
+	})
+
+	ids := f.wsDeviceIDSnapshot()
+	if len(ids) != 2 {
+		t.Fatalf("connection ids = %v, want exactly two", ids)
+	}
+	if ids[0] == ids[1] {
+		t.Fatalf("concurrent sends would share relay id %q and evict each other", ids[0])
+	}
+	for _, id := range ids {
+		if len(id) > 64 {
+			t.Fatalf("connection id %q has %d characters, relay limit is 64", id, len(id))
+		}
+		if !strings.Contains(id, "-out-") {
+			t.Fatalf("connection id %q lost the outbound marker", id)
+		}
+	}
+	for _, raw := range f.sealedMailSnapshot() {
+		var envelope map[string]interface{}
+		if err := json.Unmarshal(raw, &envelope); err != nil {
+			t.Fatalf("decode sealed offer: %v", err)
+		}
+		_, inner, err := openSealed(peerKey, envelope)
+		if err != nil {
+			t.Fatalf("open sealed offer: %v", err)
+		}
+		if got := envelopeString(inner, "sender_id"); got != stableID {
+			t.Fatalf("offer sender_id = %q, want the full stable id", got)
+		}
 	}
 }

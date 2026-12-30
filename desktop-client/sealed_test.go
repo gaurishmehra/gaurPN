@@ -2,12 +2,46 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+// sealEnvelopeWithID seals an envelope with an explicit msg_id and ts, so
+// tests can drive replay and freshness behavior that sealEnvelope's random
+// ids and current timestamps cannot reach. The construction mirrors
+// sealEnvelope byte for byte.
+func sealEnvelopeWithID(t *testing.T, peerKey []byte, targetID, kind, msgID string, ts int64, inner map[string]interface{}) map[string]interface{} {
+	t.Helper()
+	nonce, err := RandomBytes(12)
+	if err != nil {
+		t.Fatalf("nonce: %v", err)
+	}
+	data, err := json.Marshal(inner)
+	if err != nil {
+		t.Fatalf("marshal inner: %v", err)
+	}
+	aad := []byte(fmt.Sprintf("seal:v3:%s:%s:%d:%s", targetID, msgID, ts, kind))
+	ciphertext, err := EncryptClipboard(deriveSealKey(peerKey, kind), nonce, data, aad)
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	return map[string]interface{}{
+		"type":      "sealed",
+		"v":         float64(3),
+		"target_id": targetID,
+		"msg_id":    msgID,
+		"ts":        float64(ts),
+		"kind":      kind,
+		"nonce":     base64.StdEncoding.EncodeToString(nonce),
+		"data":      base64.StdEncoding.EncodeToString(ciphertext),
+	}
+}
 
 func TestSealEnvelopeRoundTrip(t *testing.T) {
 	peer := []byte("peer-key-material")
@@ -158,55 +192,102 @@ func TestSealedEnvelopeDropsReplay(t *testing.T) {
 	}
 }
 
-func TestSealedMediaCommandExpires(t *testing.T) {
+// TestSealedMediaCommandExpiresOnAuthenticatedTS pins the freshness fix: the
+// 30-second media_command window reads the authenticated outer ts (bound into
+// the seal AAD), never the relay-stamped relay_ts, which sits outside the AAD.
+func TestSealedMediaCommandExpiresOnAuthenticatedTS(t *testing.T) {
 	peer := []byte("peer-key-material")
 	inner := map[string]interface{}{
 		"sender_id":  "device-A",
 		"command":    "pause",
 		"session_id": "org.mpris.MediaPlayer2.firefox",
 	}
-	envelope, err := sealEnvelope(peer, "device-A", "media_command", inner)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfg := Config{DeviceID: "device-A", Name: "Lilac"}
+	now := time.Now().UnixMilli()
 
-	// The relay stamps relay_ts when it first sees the envelope; a mailbox
-	// replay delivers the original receive time, which must expire.
-	old := time.Now().Add(-time.Minute).UnixMilli()
-	envelope["relay_ts"] = float64(old)
-
+	// An old authenticated ts expires even when the relay stamps a fresh
+	// relay_ts: the relay cannot launder a stale command with a new receive
+	// time, because freshness reads the AAD-bound outer ts.
+	stale := sealEnvelopeWithID(t, peer, "device-A", "media_command", "seal-stale-1", now-int64(time.Minute/time.Millisecond), inner)
+	stale["relay_ts"] = float64(now)
 	out := captureLog(func() {
-		handleIncomingSealed(cfg, "", peer, nil, nil, nil, envelope)
+		handleIncomingSealed(cfg, "", peer, nil, nil, nil, stale)
 	})
 	if !contains(out, "Dropped replayed or expired media_command envelope") {
-		t.Fatalf("a media command older than 30 seconds must be dropped, got: %s", out)
+		t.Fatalf("a media command with an old authenticated ts must be dropped, got: %s", out)
 	}
 	if contains(out, "Could not open") {
-		t.Fatalf("an expired command must be dropped before decryption, got: %s", out)
+		t.Fatalf("the stale command authenticated fine and must expire after opening, got: %s", out)
 	}
 
-	// A fresh command with a current relay timestamp passes the guard and
-	// opens cleanly (the nil localMedia watcher then discards it).
-	fresh, err := sealEnvelope(peer, "device-A", "media_command", inner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fresh["relay_ts"] = float64(time.Now().UnixMilli())
+	// A fresh authenticated ts passes even with an old relay_ts: relay_ts is
+	// not the freshness proof. The nil localMedia watcher then discards the
+	// command without side effects.
+	fresh := sealEnvelopeWithID(t, peer, "device-A", "media_command", "seal-fresh-1", now, inner)
+	fresh["relay_ts"] = float64(now - int64(time.Hour/time.Millisecond))
 	out = captureLog(func() {
 		handleIncomingSealed(cfg, "", peer, nil, nil, nil, fresh)
 	})
 	if contains(out, "Dropped replayed or expired media_command envelope") {
-		t.Fatalf("a fresh media command must pass the guard, got: %s", out)
+		t.Fatalf("a fresh media command must pass the guard regardless of relay_ts, got: %s", out)
 	}
 	if contains(out, "Could not open") {
 		t.Fatalf("a fresh media command must decrypt cleanly, got: %s", out)
 	}
 }
 
+// TestSealedEnvelopeInvalidFrameDoesNotPoisonMsgID pins the
+// authenticate-before-dedup ordering on the sealed path: an unauthenticated
+// frame must fail the seal check without consuming its msg_id, a valid frame
+// with that same id must still be processed, and a replay of the valid frame
+// must be dropped.
+func TestSealedEnvelopeInvalidFrameDoesNotPoisonMsgID(t *testing.T) {
+	peer := []byte("peer-key-material")
+	cfg := Config{DeviceID: "device-A", Name: "Lilac"}
+	msgID := "seal-poison-1"
+
+	// Overwriting msg_id breaks the AAD, so this frame fails authentication
+	// while carrying the id the valid frame below will use.
+	garbage := sealedTestEnvelope(t, peer, "device-A")
+	garbage["msg_id"] = msgID
+	out := captureLog(func() {
+		handleIncomingSealed(cfg, "", peer, nil, nil, nil, garbage)
+	})
+	if !contains(out, "Could not open") {
+		t.Fatalf("an unauthenticated frame must fail the seal check, got: %s", out)
+	}
+	if contains(out, "Dropped replayed") {
+		t.Fatalf("an unauthenticated frame must not reach the replay guard, got: %s", out)
+	}
+
+	// A valid envelope with the same msg_id is processed: the garbage frame
+	// did not poison the id. notification_ack only logs, so the test stays
+	// side-effect free.
+	valid := sealEnvelopeWithID(t, peer, "device-A", "notification_ack", msgID, time.Now().UnixMilli(), map[string]interface{}{
+		"sender_id":   "device-A",
+		"sender_name": "Lilac",
+		"notif_key":   "desktop-abc",
+		"status":      "displayed",
+	})
+	out = captureLog(func() {
+		handleIncomingSealed(cfg, "", peer, nil, nil, nil, valid)
+	})
+	if !contains(out, "[SEALED] Notification desktop-abc") {
+		t.Fatalf("a valid frame with an unpoisoned msg_id must be processed, got: %s", out)
+	}
+
+	// A replay of the valid envelope is dropped as a duplicate.
+	out = captureLog(func() {
+		handleIncomingSealed(cfg, "", peer, nil, nil, nil, valid)
+	})
+	if !contains(out, "Dropped replayed or expired notification_ack envelope") {
+		t.Fatalf("a replayed valid envelope must be dropped, got: %s", out)
+	}
+}
+
 // --- D5: sealed receive caps ---
 
-func TestSealedOfferGeometryOK(t *testing.T) {
+func TestOfferGeometryOK(t *testing.T) {
 	const maxCount = 65536
 	cases := []struct {
 		name       string
@@ -233,8 +314,8 @@ func TestSealedOfferGeometryOK(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := sealedOfferGeometryOK(tc.fileSize, tc.chunkSize, tc.chunkCount, tc.hashCount); got != tc.want {
-				t.Fatalf("sealedOfferGeometryOK(%d, %d, %d, %d) = %v, want %v",
+			if got := offerGeometryOK(tc.fileSize, tc.chunkSize, tc.chunkCount, tc.hashCount); got != tc.want {
+				t.Fatalf("offerGeometryOK(%d, %d, %d, %d) = %v, want %v",
 					tc.fileSize, tc.chunkSize, tc.chunkCount, tc.hashCount, got, tc.want)
 			}
 		})

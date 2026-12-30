@@ -70,10 +70,6 @@ func handleIncomingNotification(cfg Config, peerCryptoKey []byte, client *wsClie
 		nonceB64 == "" || dataB64 == "" {
 		return
 	}
-	if !replayGuard.Allow("notification", msgID, envelopeRelayTs(envelope)) {
-		log.Printf("[NOTIF] Dropped replayed notification from %s (msg_id=%s)", logFromID, singleLineDisplayName(msgID))
-		return
-	}
 
 	nonce, err := base64.StdEncoding.DecodeString(nonceB64)
 	if err != nil {
@@ -89,6 +85,14 @@ func handleIncomingNotification(cfg Config, peerCryptoKey []byte, client *wsClie
 	)
 	if err != nil {
 		log.Printf("[NOTIF] Authentication failed for notification from %s", logFromID)
+		return
+	}
+	// Deduplicate only after authentication: msg_id and ts are bound into
+	// the notification AAD, so an unauthenticated frame must not consume a
+	// replay-guard id, and the relay-stamped relay_ts is not an authenticity
+	// proof.
+	if !replayGuard.Allow("notification", msgID, ts) {
+		log.Printf("[NOTIF] Dropped replayed notification from %s (msg_id=%s)", logFromID, singleLineDisplayName(msgID))
 		return
 	}
 	if len(plaintext) > 256*1024 {

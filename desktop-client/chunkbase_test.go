@@ -71,3 +71,30 @@ func TestDrainAndCloseToleratesNil(t *testing.T) {
 	// The daemon calls this on paths where no socket was opened.
 	drainAndClose(nil)
 }
+
+// TestLegacyPipeURLUsesTheResolvedBase pins the v1 pipe routing fix: the pipe
+// GET dials the same resolved authority as the chunk transport, not
+// cfg.RelayAddr, and a loopback relay address is still dialled as-is.
+func TestLegacyPipeURLUsesTheResolvedBase(t *testing.T) {
+	chunkBase.Store(nil)
+	t.Cleanup(func() { chunkBase.Store(nil) })
+
+	// Off-tunnel: the memoised authority is the access-key link's loopback
+	// address, and the pipe must dial it rather than the configured relay
+	// address, which is unroutable without the tunnel.
+	chunkBase.Store(&chunkBaseEntry{relayAddr: "198.51.100.1:9876", dialAddr: "127.0.0.1:41234"})
+	cfg := Config{RelayAddr: "198.51.100.1:9876"}
+	got := legacyPipeURL(cfg, "tx-abc")
+	if want := "http://127.0.0.1:41234/pipe?transfer_id=tx-abc&role=receiver"; got != want {
+		t.Fatalf("legacyPipeURL = %q, want %q", got, want)
+	}
+
+	// A loopback relay address (a fixture, or the tunnel's own proxy) is
+	// dialled as-is and skips route selection.
+	chunkBase.Store(nil)
+	cfg = Config{RelayAddr: "127.0.0.1:9876"}
+	got = legacyPipeURL(cfg, "tx-abc")
+	if want := "http://127.0.0.1:9876/pipe?transfer_id=tx-abc&role=receiver"; got != want {
+		t.Fatalf("legacyPipeURL = %q, want %q", got, want)
+	}
+}

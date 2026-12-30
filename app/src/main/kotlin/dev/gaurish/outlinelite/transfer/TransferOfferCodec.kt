@@ -9,6 +9,30 @@ import dev.gaurish.outlinelite.util.StdBase64
  */
 internal object TransferOfferCodec {
 
+    const val CHUNK_SIZE = 1 shl 20
+    private const val MAX_CHUNK_COUNT = 65536
+
+    /** Matches desktop offerGeometryOK without overflowing Long arithmetic. */
+    fun offerGeometryOK(
+        fileSize: Long,
+        chunkSize: Int,
+        chunkCount: Int,
+        hashCount: Int,
+    ): Boolean {
+        if (chunkSize != CHUNK_SIZE ||
+            chunkCount < 0 || chunkCount > MAX_CHUNK_COUNT ||
+            hashCount != chunkCount ||
+            fileSize < 0L
+        ) {
+            return false
+        }
+        if (fileSize == 0L) return chunkCount == 0 && hashCount == 0
+
+        // Ceil(fileSize / CHUNK_SIZE) without fileSize + CHUNK_SIZE - 1 overflow.
+        val expectedChunkCount = (fileSize - 1L) / CHUNK_SIZE + 1L
+        return chunkCount.toLong() == expectedChunkCount
+    }
+
     /**
      * Canonical offer verification string for v2 transfers. The sender signs
      * this and the receiver rebuilds it before trusting an offer. The trailing

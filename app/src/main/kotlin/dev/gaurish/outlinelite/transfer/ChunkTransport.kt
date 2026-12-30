@@ -40,7 +40,7 @@ object ChunkTransport {
 
     private const val TAG = "ChunkTransport"
 
-    const val CHUNK_SIZE = 1 shl 20
+    const val CHUNK_SIZE = TransferOfferCodec.CHUNK_SIZE
     const val MAX_CHUNK_SIZE = 4 shl 20
     private const val CONCURRENCY = 4
     private const val UPLOAD_ATTEMPTS = 6

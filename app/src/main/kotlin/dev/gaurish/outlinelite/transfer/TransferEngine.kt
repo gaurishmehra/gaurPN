@@ -52,9 +52,6 @@ internal class TransferEngine(
 
         /** v1 part-file write buffer. */
         const val V1_PIPE_BUFFER_BYTES = 1 shl 20
-
-        /** Chunk-count sanity bound for a v2 offer. */
-        const val MAX_CHUNK_COUNT = 65536
     }
 
     suspend fun handleSealedOfferV3(
@@ -79,8 +76,13 @@ internal class TransferEngine(
         val replyTo = inner.optString("reply_to")
         val mimeHint = inner.optString("mime_type")
         if (!Crypto.isTransferId(transferId) || sessionId.isBlank() || rawName.isBlank() ||
-            fileHash.isBlank() || chunkSize <= 0 || chunkCount < 0 ||
-            chunkHashesArray == null || chunkHashesArray.length() != chunkCount
+            fileHash.isBlank() || chunkHashesArray == null ||
+            !TransferOfferCodec.offerGeometryOK(
+                fileSize = fileSize,
+                chunkSize = chunkSize,
+                chunkCount = chunkCount,
+                hashCount = chunkHashesArray.length(),
+            )
         ) {
             return
         }
@@ -566,12 +568,13 @@ internal class TransferEngine(
             return
         }
 
-        val validEmpty = fileSize == 0L && chunkCount == 0
-        val validNonEmpty = fileSize > 0L && chunkCount > 0
-        if (sessionId.isBlank() || fileHash.isBlank() || chunkSize <= 0 ||
-            chunkSize > ChunkTransport.MAX_CHUNK_SIZE || chunkCount > MAX_CHUNK_COUNT ||
-            (!validEmpty && !validNonEmpty) || chunkHashesArray == null ||
-            chunkHashesArray.length() != chunkCount
+        if (sessionId.isBlank() || fileHash.isBlank() || chunkHashesArray == null ||
+            !TransferOfferCodec.offerGeometryOK(
+                fileSize = fileSize,
+                chunkSize = chunkSize,
+                chunkCount = chunkCount,
+                hashCount = chunkHashesArray.length(),
+            )
         ) {
             Log.e(TAG, "Rejecting malformed v2 offer $transferId")
             return

@@ -9,13 +9,13 @@ import (
 	"strings"
 )
 
-// notifySession applies the one-shot outbound identity — the "-out" suffix
-// keeps the daemon's connection registered — loads the cluster token,
-// derives the sub keys, and connects to the relay. It is the shared
-// prologue of runNotify and runNotifyAll.
+// notifySession applies a unique one-shot outbound identity so concurrent
+// notifications cannot evict each other or the daemon, loads the cluster token,
+// derives the sub keys, and connects to the relay. It is the shared prologue of
+// runNotify and runNotifyAll.
 func notifySession(cfg Config) (Config, *wsClient, []byte) {
 	cfg.SenderID = cfg.DeviceID
-	cfg.DeviceID = cfg.SenderID + "-out"
+	cfg.DeviceID = nextOutgoingConnectionID(cfg.SenderID)
 
 	token, err := loadToken(cfg.TokenFile)
 	if err != nil {

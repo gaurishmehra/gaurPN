@@ -28,6 +28,12 @@ import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
+private const val MEDIA_COMMAND_FRESHNESS_MS = 30_000L
+
+/** Matches the desktop's one-sided freshness window for authenticated timestamps. */
+internal fun isMediaCommandFresh(authenticatedTs: Long, now: Long): Boolean =
+    now - authenticatedTs <= MEDIA_COMMAND_FRESHNESS_MS
+
 data class MediaBridgeState(
     val active: Boolean = false,
     val title: String? = null,
@@ -308,7 +314,7 @@ object MediaSessionBridge {
         }.getOrNull()
     }
 
-    fun handleCommand(context: Context, inner: JSONObject, ts: Long) {
+    fun handleCommand(context: Context, inner: JSONObject, authenticatedTs: Long) {
         if (!enabled) {
             // One line per process, not per command. A media command has no
             // reply channel, so without this a disabled receiver is
@@ -323,8 +329,9 @@ object MediaSessionBridge {
             return
         }
         // Media commands are ephemeral; a mailbox replay minutes later must
-        // not pause or skip a track unexpectedly.
-        if (System.currentTimeMillis() - ts > 30_000L) return
+        // not pause or skip a track unexpectedly. The caller supplies the
+        // authenticated outer ts, never the relay-controlled relay_ts.
+        if (!isMediaCommandFresh(authenticatedTs, System.currentTimeMillis())) return
         // Volume is a device-level control, not a transport control. It used to
         // sit inside the same `when` as play/pause, behind a lookup that returns
         // when no media session exists, so a phone with nothing playing silently

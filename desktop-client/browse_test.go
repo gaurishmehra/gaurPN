@@ -1575,9 +1575,14 @@ func TestBrowseLimiterCapacity(t *testing.T) {
 	}
 }
 
-// TestLegacyRequestDeclinedFast pins the desktop target's answer to the old
-// picker/screenshot request kind: an immediate "unsupported" decline, so the
+// TestLegacyRequestDeclinedFast pins the desktop target's answer to legacy
+// request kinds it does not serve: an immediate "unsupported" decline, so the
 // CLI fails in milliseconds instead of waiting out its five-minute window.
+// The inner kind "files" is the old picker flow, which desktops never served.
+// Inner kind "screenshot" is deliberately NOT declined here anymore: it now
+// routes to the trust-gated screenshot handler (pinned by the dispatch tests
+// in screenshot_test.go), and "camera" is declined because desktops serve no
+// camera.
 func TestLegacyRequestDeclinedFast(t *testing.T) {
 	fx := newBrowseTargetFixture(t)
 	requestID, err := NewRequestID()
@@ -1589,7 +1594,7 @@ func TestLegacyRequestDeclinedFast(t *testing.T) {
 		"requester_id":   fx.requesterID,
 		"requester_name": "Requestor",
 		"target_id":      fx.cfg.DeviceID,
-		"kind":           "screenshot",
+		"kind":           "files",
 		"expires_ts":     time.Now().Add(5 * time.Minute).UnixMilli(),
 		"grant":          strings.Repeat("ab", 32),
 		"ts":             time.Now().UnixMilli(),

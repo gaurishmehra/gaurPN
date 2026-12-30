@@ -33,12 +33,31 @@ const (
 	downloadRetries = 30
 )
 
+// proxyFreeTransport is a clone of http.DefaultTransport with Proxy disabled.
+// DefaultTransport honors HTTP_PROXY/http_proxy, and relay requests carry the
+// derived relay token in X-Gaur-Token plus the capability tag in the URL — they
+// must never be routed through a configured proxy, off the tunnel and off the
+// access-key link. The clone leaves the shared default untouched.
+var proxyFreeTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return t
+}()
+
 // chunkHTTPClient is the client for every chunk and transfer-metadata request.
 // http.DefaultClient has no timeout, so a relay that accepts a connection and
 // then black-holes the response would park a worker forever. 60 seconds covers
 // a slow-tunnel 4 MiB PUT while bounding a hang. Package var so tests can
 // substitute a short timeout.
-var chunkHTTPClient = &http.Client{Timeout: 60 * time.Second}
+var chunkHTTPClient = &http.Client{Timeout: 60 * time.Second, Transport: proxyFreeTransport}
+
+// pipeHTTPClient carries the long-lived /pipe streams (the legacy v1 receive
+// path). A pipe can legitimately stream for minutes, so unlike chunk calls it
+// has no total client timeout; the bound comes from the request context, which
+// the receive path arms with a size-scaled deadline and the daemon cancels when
+// a transfer is superseded. It shares the proxy-free transport so pipe traffic
+// never honors proxy environment variables either.
+var pipeHTTPClient = &http.Client{Transport: proxyFreeTransport}
 
 // ReceiveState is the durable resume bitmap for one incoming transfer. It is
 // written next to the .part file so a killed daemon can pick up where it left

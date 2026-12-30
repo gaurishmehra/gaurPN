@@ -103,6 +103,18 @@ func (c *wsClient) Close() error {
 	return c.conn.Close()
 }
 
+// relayDialer is a copy of websocket.DefaultDialer with Proxy disabled.
+// DefaultDialer honors HTTP_PROXY/http_proxy, which would send the relay
+// handshake — device id and name in the URL, the derived relay token in the
+// X-Gaur-Token header — to a configured proxy in plaintext, off the tunnel and
+// off the access-key link. Relay traffic must never leave through a third
+// party, so the proxy hook is removed rather than inherited.
+var relayDialer = func() *websocket.Dialer {
+	d := *websocket.DefaultDialer
+	d.Proxy = nil
+	return &d
+}()
+
 func connectWS(cfg Config, token string) (*websocket.Conn, error) {
 	// The relay address is resolved per attempt, not per process: the route
 	// changes when the VPN comes or goes, and "always on" means the daemon
@@ -125,7 +137,7 @@ func connectWS(cfg Config, token string) (*websocket.Conn, error) {
 	// lands in URL form (the relay accepts both; the header is the contract).
 	header := http.Header{}
 	header.Set("X-Gaur-Token", token)
-	conn, _, err := websocket.DefaultDialer.Dial(u.String(), header)
+	conn, _, err := relayDialer.Dial(u.String(), header)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +401,12 @@ func buildPeerEntries(cfg Config, peerCryptoKey []byte, peersRaw []interface{}, 
 			ID:     id,
 			Name:   name,
 			Status: "online",
-			IsSelf: id == cfg.DeviceID || strings.EqualFold(name, cfg.Name),
+			// Self is the stable device id only, never the display name: two
+			// machines can share a name (the default is "Lilac"), and a name
+			// match would mark the other machine as this one — hiding it from
+			// the shell peer list and skipping it in clipboard and media
+			// fan-out.
+			IsSelf: id == cfg.DeviceID,
 		}
 		if blob, _ := pMap["status"].(string); blob != "" && id != cfg.DeviceID {
 			battery, charging, ts, err := DecodeStatusBlob(statusKey, id, blob)

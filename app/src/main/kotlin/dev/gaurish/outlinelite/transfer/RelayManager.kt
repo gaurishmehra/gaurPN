@@ -1445,7 +1445,6 @@ object RelayManager {
         val targetId = json.optString("target_id")
         val msgId = json.optString("msg_id")
         val ts = json.optLong("ts", 0L)
-        val relayTs = json.optLong("relay_ts", ts)
         val kind = json.optString("kind")
         val nonceB64 = json.optString("nonce")
         val dataB64 = json.optString("data")
@@ -1588,7 +1587,9 @@ object RelayManager {
                 }
             }
             "media_command" -> {
-                MediaSessionBridge.handleCommand(context, inner, relayTs)
+                // relay_ts is outside the seal AAD; only the authenticated
+                // outer ts may decide whether this command is still fresh.
+                MediaSessionBridge.handleCommand(context, inner, ts)
             }
         }
     }

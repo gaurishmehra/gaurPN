@@ -38,10 +38,10 @@ func handleIncomingClipboard(cfg Config, peerCryptoKey []byte, envelope map[stri
 	logFromID := singleLineDisplayName(fromID)
 	msgID := envelopeString(envelope, "msg_id")
 	ts := envelopeInt64(envelope, "ts")
-	relayTs := ts
-	if _, ok := envelope["relay_ts"]; ok {
-		relayTs = envelopeInt64(envelope, "relay_ts")
-	}
+	// relay_ts is outside the clipboard AAD, so it is only an ordering hint
+	// between authenticated updates — never an authenticity or freshness
+	// proof. envelopeRelayTs falls back to the sender's ts when absent.
+	relayTs := envelopeRelayTs(envelope)
 	kind := envelopeString(envelope, "kind")
 	mime := envelopeString(envelope, "mime")
 	nonceB64 := envelopeString(envelope, "nonce")
@@ -51,14 +51,6 @@ func handleIncomingClipboard(cfg Config, peerCryptoKey []byte, envelope map[stri
 		return
 	}
 	log.Printf("[CLIP] Received %s clipboard from %s (relayTs=%d, b64=%d)", kind, logFromID, relayTs, len(dataB64))
-
-	clipboardStateMu.Lock()
-	if relayTs <= clipboardLastTs {
-		log.Printf("[CLIP] Dropped stale clipboard from %s (relayTs=%d last=%d)", logFromID, relayTs, clipboardLastTs)
-		clipboardStateMu.Unlock()
-		return
-	}
-	clipboardStateMu.Unlock()
 
 	nonce, err := base64.StdEncoding.DecodeString(nonceB64)
 	if err != nil {
@@ -74,6 +66,20 @@ func handleIncomingClipboard(cfg Config, peerCryptoKey []byte, envelope map[stri
 		log.Printf("[CLIP] Authentication failed for clipboard from %s", logFromID)
 		return
 	}
+	// Deduplicate and order only after authentication: msg_id and ts are
+	// bound into the clipboard AAD, so an unauthenticated frame must not
+	// consume a replay-guard id or move the ordering watermark.
+	if !replayGuard.Allow("clipboard", msgID, ts) {
+		log.Printf("[CLIP] Dropped replayed clipboard from %s (msg_id=%s)", logFromID, singleLineDisplayName(msgID))
+		return
+	}
+	clipboardStateMu.Lock()
+	if relayTs <= clipboardLastTs {
+		log.Printf("[CLIP] Dropped stale clipboard from %s (relayTs=%d last=%d)", logFromID, relayTs, clipboardLastTs)
+		clipboardStateMu.Unlock()
+		return
+	}
+	clipboardStateMu.Unlock()
 	if kind == "text" && len(plaintext) > 1024*1024 {
 		log.Printf("[CLIP] Rejecting oversized text clipboard from %s (%d bytes)", logFromID, len(plaintext))
 		return
@@ -143,10 +149,6 @@ func handleIncomingText(cfg Config, peerCryptoKey []byte, envelope map[string]in
 		log.Printf("[TEXT] Dropped malformed text message from %s", logFromID)
 		return
 	}
-	if !replayGuard.Allow("text", msgID, envelopeRelayTs(envelope)) {
-		log.Printf("[TEXT] Dropped replayed text message from %s (msg_id=%s)", logFromID, singleLineDisplayName(msgID))
-		return
-	}
 
 	nonce, err := base64.StdEncoding.DecodeString(nonceB64)
 	if err != nil {
@@ -160,6 +162,14 @@ func handleIncomingText(cfg Config, peerCryptoKey []byte, envelope map[string]in
 	plaintext, err := DecryptClipboard(DeriveTextKey(peerCryptoKey), nonce, ciphertext, aad)
 	if err != nil {
 		log.Printf("[TEXT] Authentication failed for text message from %s", logFromID)
+		return
+	}
+	// Deduplicate only after authentication: msg_id and ts are bound into
+	// the text AAD, so an unauthenticated frame must not consume a
+	// replay-guard id, and the relay-stamped relay_ts is not an
+	// authenticity proof.
+	if !replayGuard.Allow("text", msgID, ts) {
+		log.Printf("[TEXT] Dropped replayed text message from %s (msg_id=%s)", logFromID, singleLineDisplayName(msgID))
 		return
 	}
 
@@ -232,10 +242,79 @@ func handleIncomingTransfer(ctx context.Context, cfg Config, relayToken string, 
 		handleIncomingTransferV2(ctx, cfg, relayToken, peerCryptoKey, wsConn, offer)
 		return
 	}
-	handleIncomingTransferV1(cfg, relayToken, peerCryptoKey, wsConn, offer)
+	handleIncomingTransferV1(ctx, cfg, relayToken, peerCryptoKey, wsConn, offer)
 }
 
-func handleIncomingTransferV1(cfg Config, relayToken string, peerCryptoKey []byte, wsConn *wsClient, offer map[string]interface{}) {
+// legacyPipeURL builds the v1 receiver's pipe GET. It must dial the same
+// resolved authority as the chunk transport (chunkBaseAddr), not
+// cfg.RelayAddr: off-tunnel the configured address is unroutable, and the
+// access-key link's loopback address is the only way to reach the relay —
+// the same defect the chunk transport and camPipeURL had. A loopback relay
+// address is dialled as-is and skips route selection.
+func legacyPipeURL(cfg Config, transferID string) string {
+	return fmt.Sprintf("http://%s/pipe?transfer_id=%s&role=receiver", chunkBaseAddr(cfg), transferID)
+}
+
+// legacyPipeIdleTimeout bounds rendezvous and gaps between bytes, not the
+// total transfer duration. It matches the relay's idle sweep; slow but
+// progressing legacy receivers remain valid. Package var so tests can shrink it.
+var legacyPipeIdleTimeout = 5 * time.Minute
+
+// pipeIdleBody resets the dial's idle timer whenever bytes arrive. The timer
+// cancels the request context, which interrupts a blocked network read. If
+// expiry races a read, expiry may win; cancellation is safe and a later offer
+// can retry the transfer.
+type pipeIdleBody struct {
+	io.ReadCloser
+	timer       *time.Timer
+	idleTimeout time.Duration
+	cancel      context.CancelFunc
+}
+
+func (b *pipeIdleBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.timer.Reset(b.idleTimeout)
+	}
+	return n, err
+}
+
+func (b *pipeIdleBody) Close() error {
+	b.timer.Stop()
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
+// dialLegacyPipe opens the receiver side of the v1 pipe. Its idle timer covers
+// the response headers and every subsequent gap between reads; closing the
+// body stops the timer and releases the request context. The parent ctx still
+// cancels the stream immediately when a newer transfer supersedes this one.
+func dialLegacyPipe(ctx context.Context, cfg Config, relayToken, transferID string) (*http.Response, error) {
+	pipeCtx, cancelPipe := context.WithCancel(ctx)
+	idleTimer := time.AfterFunc(legacyPipeIdleTimeout, cancelPipe)
+	req, err := http.NewRequestWithContext(pipeCtx, http.MethodGet, legacyPipeURL(cfg, transferID), nil)
+	if err != nil {
+		idleTimer.Stop()
+		cancelPipe()
+		return nil, err
+	}
+	req.Header.Set("X-Gaur-Token", relayToken)
+	resp, err := pipeHTTPClient.Do(req)
+	if err != nil {
+		idleTimer.Stop()
+		cancelPipe()
+		return nil, err
+	}
+	resp.Body = &pipeIdleBody{
+		ReadCloser:  resp.Body,
+		timer:       idleTimer,
+		idleTimeout: legacyPipeIdleTimeout,
+		cancel:      cancelPipe,
+	}
+	return resp, nil
+}
+
+func handleIncomingTransferV1(ctx context.Context, cfg Config, relayToken string, peerCryptoKey []byte, wsConn *wsClient, offer map[string]interface{}) {
 	common := parseOfferCommon(offer)
 	transferID := common.TransferID
 	senderID := common.SenderID
@@ -324,16 +403,20 @@ func handleIncomingTransferV1(cfg Config, relayToken string, peerCryptoKey []byt
 	}
 	_ = wsConn.WriteJSON(acceptMsg)
 
-	// Connect to pipe. Token rides in the header, not the URL.
-	pipeURL := fmt.Sprintf("http://%s/pipe?transfer_id=%s&role=receiver", cfg.RelayAddr, transferID)
-	req, _ := http.NewRequest("GET", pipeURL, nil)
-	req.Header.Set("X-Gaur-Token", relayToken)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
+	// Connect to pipe through dialLegacyPipe: the same resolved authority as
+	// the chunk transport, with idle rather than total-duration bounds. The
+	// transfer context cancels a superseded stream instead of racing the next
+	// attempt on the same .part file.
+	resp, err := dialLegacyPipe(ctx, cfg, relayToken, transferID)
+	if err != nil {
 		log.Printf("[RECV] Failed to connect to pipe: %v", err)
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("[RECV] Failed to connect to pipe: relay returned %s", resp.Status)
+		return
+	}
 
 	// Finding 2: Safe collision handling & .part temporary staging (auto-accept active)
 	// The inbox holds received plaintext: it must exist and be owner-only.
@@ -488,14 +571,16 @@ func handleIncomingTransferV2(ctx context.Context, cfg Config, relayToken string
 		writeTransferReject(wsConn, senderID, transferID, "invalid_transfer_id")
 		return
 	}
-	validEmpty := fileSize == 0 && chunkCount == 0
-	validNonEmpty := fileSize > 0 && chunkCount > 0
-	if chunkSize <= 0 || chunkSize > MaxChunkSize || chunkCount > 65536 || (!validEmpty && !validNonEmpty) {
-		return
-	}
+	// One geometry validator shared with the sealed v3 path: the chunk size
+	// must be the pinned 1 MiB ChunkSize (every current sender offers it,
+	// and the receive math below is pinned to it), the count is bounded,
+	// the manifest carries one hash per chunk, and the file size must be
+	// exactly consistent with the chunk count (empty = 0/0, otherwise
+	// count = ceil(size/chunkSize)).
 	chunkHashes := parseStringArray(offer["chunk_hashes"])
-	if len(chunkHashes) != chunkCount {
-		log.Printf("[RECV] Rejecting %s: manifest has %d hashes for %d chunks", transferID, len(chunkHashes), chunkCount)
+	if !offerGeometryOK(fileSize, chunkSize, chunkCount, len(chunkHashes)) {
+		log.Printf("[RECV] Rejecting %s: malformed chunk geometry (size=%d chunkSize=%d count=%d hashes=%d)",
+			transferID, fileSize, chunkSize, chunkCount, len(chunkHashes))
 		return
 	}
 

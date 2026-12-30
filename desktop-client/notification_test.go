@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/base64"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNotifySendArgsEndsOptionsBeforePositionals(t *testing.T) {
@@ -115,5 +118,115 @@ func TestEscapeAppleScriptString(t *testing.T) {
 	}
 	if !strings.Contains(inert, `\"`) {
 		t.Fatalf("quotes must be escaped: %q", inert)
+	}
+}
+
+// notificationEnvelope builds a legacy notification_event envelope with an
+// explicit msg_id, sealed the way the Android mirror seals it. sender_id is
+// the receiver's own id so the trust filter cannot interfere; from_id carries
+// the AAD-bound sender identity.
+func notificationEnvelope(t *testing.T, peerKey []byte, cfg Config, fromID, msgID string, ts int64, event string, plaintext []byte) map[string]interface{} {
+	t.Helper()
+	nonce, err := RandomBytes(12)
+	if err != nil {
+		t.Fatalf("nonce: %v", err)
+	}
+	aad := []byte(fmt.Sprintf("notification:%s:%s:%d:%s", fromID, msgID, ts, event))
+	ciphertext, err := EncryptClipboard(DeriveNotificationKey(peerKey), nonce, plaintext, aad)
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	return map[string]interface{}{
+		"type":      "notification_event",
+		"sender_id": cfg.DeviceID,
+		"from_id":   fromID,
+		"from_name": "Pixel",
+		"msg_id":    msgID,
+		"ts":        float64(ts),
+		"event":     event,
+		"nonce":     base64.StdEncoding.EncodeToString(nonce),
+		"data":      base64.StdEncoding.EncodeToString(ciphertext),
+	}
+}
+
+// TestHandleIncomingNotificationAuthenticatesBeforeDedup pins the replay
+// ordering fix on the legacy notification path: an unauthenticated frame must
+// fail authentication without consuming its msg_id, a valid frame with that
+// id must be processed, and a replay of the valid frame must be dropped. The
+// "removed" event returns before any display side effect, keeping the test
+// free of notify-send and process scans.
+func TestHandleIncomingNotificationAuthenticatesBeforeDedup(t *testing.T) {
+	peerKey := []byte("peer-key-material")
+	cfg := Config{DeviceID: "desktop-1", Notifications: true}
+	msgID := "notif-poison-1"
+	now := time.Now().UnixMilli()
+
+	savedGuard := replayGuard
+	replayGuard = NewReplayGuard()
+	t.Cleanup(func() { replayGuard = savedGuard })
+
+	garbage := notificationEnvelope(t, peerKey, cfg, "phone-1", msgID, now, "removed", []byte("{}"))
+	garbage["data"] = "aW52YWxpZA=="
+	out := captureLog(func() {
+		handleIncomingNotification(cfg, peerKey, nil, garbage)
+	})
+	if !contains(out, "Authentication failed") {
+		t.Fatalf("an unauthenticated frame must fail authentication, got: %s", out)
+	}
+	if contains(out, "Dropped replayed") {
+		t.Fatalf("an unauthenticated frame must not reach the replay guard, got: %s", out)
+	}
+
+	// A valid frame with the same msg_id is processed silently (the removed
+	// event returns before display): it must not be dropped as a replay,
+	// which proves the garbage frame did not poison the id.
+	valid := notificationEnvelope(t, peerKey, cfg, "phone-1", msgID, now, "removed", []byte("{}"))
+	out = captureLog(func() {
+		handleIncomingNotification(cfg, peerKey, nil, valid)
+	})
+	if contains(out, "Dropped replayed") {
+		t.Fatalf("the valid frame must not be dropped as a replay, got: %s", out)
+	}
+	if contains(out, "Authentication failed") {
+		t.Fatalf("the valid frame must authenticate, got: %s", out)
+	}
+
+	// A replay of the valid frame is dropped as a duplicate, which also
+	// proves the first valid delivery consumed the id past the guard.
+	out = captureLog(func() {
+		handleIncomingNotification(cfg, peerKey, nil, valid)
+	})
+	if !contains(out, "Dropped replayed notification") {
+		t.Fatalf("a replayed valid frame must be dropped, got: %s", out)
+	}
+}
+
+// TestNotifySessionUsesUniqueBoundedConnectionIDs pins the sibling one-shot
+// path: concurrent notifications must not share the old stable "-out" socket
+// id, while their payloads keep the full stable SenderID.
+func TestNotifySessionUsesUniqueBoundedConnectionIDs(t *testing.T) {
+	f := newFakeRelay(t)
+	cfg := Config{
+		RelayAddr: f.URL,
+		TokenFile: writeClusterToken(t, t.TempDir(), f.Token),
+		DeviceID:  strings.Repeat("d", 64),
+		Name:      "Desktop",
+	}
+	first, firstClient, _ := notifySession(cfg)
+	defer firstClient.conn.Close()
+	second, secondClient, _ := notifySession(cfg)
+	defer secondClient.conn.Close()
+	waitFor(t, 5*time.Second, func() bool { return len(f.wsDeviceIDSnapshot()) >= 2 })
+
+	if first.DeviceID == second.DeviceID {
+		t.Fatalf("concurrent notifications share relay id %q", first.DeviceID)
+	}
+	for _, got := range []Config{first, second} {
+		if got.SenderID != cfg.DeviceID {
+			t.Fatalf("SenderID = %q, want the full stable id", got.SenderID)
+		}
+		if len(got.DeviceID) > 64 {
+			t.Fatalf("connection id %q exceeds the relay's 64-character limit", got.DeviceID)
+		}
 	}
 }

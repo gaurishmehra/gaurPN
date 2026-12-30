@@ -108,9 +108,11 @@ func (g *ReplayGuard) warnMissingID(kind string) {
 var replayGuard = NewReplayGuard()
 
 // envelopeRelayTs prefers the relay's receive timestamp and falls back to the
-// sender's clock, mirroring the Android sealed handler. The relay stamps
-// relay_ts when it first receives a message, so a mailbox replay carries the
-// original receive time and expires like the live delivery.
+// sender's clock. relay_ts sits outside every payload AAD, so it is only an
+// ordering hint between already-authenticated updates (the clipboard path):
+// it must never be passed to ReplayGuard freshness checks or stand in for
+// authentication — callers judging freshness or deduplicating must use the
+// authenticated outer ts instead.
 func envelopeRelayTs(envelope map[string]interface{}) int64 {
 	if v, ok := envelope["relay_ts"]; ok && v != nil {
 		if n := numberToInt64(v); n != 0 {
