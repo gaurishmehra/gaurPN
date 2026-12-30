@@ -207,6 +207,16 @@ addr, err := outlinev.StartRelayForwarder(accessKeyJSON, "198.51.100.1:9876")
   first chunk. A loopback relay address (a fixture, or the tunnel's own local
   proxy) is dialled as-is and skips route selection, because the link exists to
   reach an address that is not routable.
+- **Relay clients ignore ambient HTTP proxies.** Desktop WebSocket and cloned
+  HTTP transports set `Proxy=nil`; the camera's hand-built transport has no
+  proxy hook. This covers chunk, metadata, camera, and legacy pipe requests.
+  `HTTP_PROXY`/`HTTPS_PROXY` therefore cannot receive the relay token header or
+  transfer metadata. The process-wide default transport remains unchanged for
+  unrelated HTTP clients.
+- **Legacy pipes bound idle time, not total duration.** The desktop v1 receiver
+  uses the same resolved authority as chunk transfers and resets a five-minute
+  idle timer on every read. Slow progress can finish; a black-holed stream and
+  a superseded transfer are still canceled.
 
 #### Keeping the link up
 
@@ -218,7 +228,11 @@ them shows up as a link that "drops all the time".
   the slot. Replacing it opens a second registration, and the relay answers two
   registrations for one id by evicting the first: a reconnect loop, not a
   recovery. On Android the handshake window is 20 s (`HANDSHAKE_GRACE_MS`); past
-  that the socket is treated as abandoned and replaced.
+  that the socket is treated as abandoned and replaced. Desktop one-shot file
+  sends and notifications use per-invocation `<stable>-out-<pid>-<sequence>`
+  connection ids, truncating only the socket prefix to 64 characters while
+  sealed payloads keep the full stable `sender_id`. Concurrent invocations
+  therefore evict neither each other nor the daemon.
 - **A liveness probe the client can observe.** The Android control socket pings
   every 15 s and OkHttp fails the socket when the pong misses. The relay's own
   ping only proves the client can reach the relay; when a flow dies silently
@@ -809,9 +823,11 @@ v3 messages use a sealed envelope:
   strips them if a client includes them. It adds only `relay_ts` and forwards
   to `target_id`.
 - Receivers drop any sealed envelope whose `target_id` does not match their own
-  device id (defense against a malicious relay redirecting mail), and dedup by
-  `msg_id` so a replayed envelope is processed once. `media_command`
-  envelopes additionally expire 30 s after their `relay_ts` (§13).
+  device id (defense against a malicious relay redirecting mail). Desktop
+  receivers authenticate before deduplicating `msg_id`, so an invalid frame
+  cannot consume a replay-guard entry. On both clients, `media_command`
+  envelopes expire 30 s after the authenticated outer `ts`, never `relay_ts`
+  (§13).
 - If the target is offline, the relay stores the envelope in an in-memory
   mailbox with a TTL (default 1h), a global byte cap (default 16 MiB), and a
   per-target byte cap (`-mailbox-max-target-bytes`, default 4 MiB) so one
@@ -820,9 +836,9 @@ v3 messages use a sealed envelope:
   removed only after the relay's write succeeds, so a rejoin that dies
   mid-drain loses nothing, and a sealed envelope whose direct write to a
   present-but-unwritable peer fails is re-queued instead of dropped. The
-  re-queued envelope keeps its original `relay_ts`, which — combined with the
-  receivers' `msg_id` dedupe — makes the resulting at-least-once delivery
-  safe.
+  re-queued envelope keeps its original `relay_ts`. On desktop, authenticated
+  `msg_id` dedupe makes the resulting at-least-once delivery safe; invalid
+  frames cannot poison that dedupe state.
 - The mailbox is cleared on relay restart. Chunks staged for a transfer are also
   cleared on restart.
 
@@ -921,10 +937,25 @@ so they are never re-broadcast.
   the phone drops the copy when it has the same app. A suppressed Android
   notification answers with `notification_ack` status `suppressed`; that is
   expected, not a delivery failure.
-- Rebranded desktop clients are matched by an explicit alias table because the
-  process name shares nothing with the Android label. WhatsApp
-  (`com.whatsapp`, including `com.whatsapp.w4b`) maps to the Linux clients
-  ZapFast (`zapfast`) and Karere (`karere`).
+- Desktop clients that ship under another name are matched by an explicit
+  alias table because the process name shares nothing with the Android label.
+  WhatsApp (`com.whatsapp`, including `com.whatsapp.w4b`) maps to the Linux
+  clients ZapFast (`zapfast`) and Karere (`karere`).
+- Mail uses the same table. Gmail (`com.google.android.gm`), Outlook
+  (`com.microsoft.office.outlook`), Samsung Email
+  (`com.samsung.android.email.provider`), AOSP Email (`com.android.email`),
+  K-9 Mail (`com.fsck.k9`), Thunderbird (`net.thunderbird.android`), FairEmail
+  (`eu.faircode.email`), and Proton Mail (`ch.protonmail.android`) all map to
+  the mail windows: geary, thunderbird, betterbird, evolution, kmail, kontact,
+  claws-mail, and mailspring. The mailbox can live in any of them, so the match
+  is per client, not per account. A phone mail app missing from the table still
+  mirrors; add its package to `desktopClientAliases` in
+  `desktop-client/notification_filter.go` to extend the list.
+- Evolution matches only its own window name. Its source registry, calendar,
+  and address book helpers are autostarted by the GNOME calendar, and the
+  kernel truncates their `comm` to 15 characters, so a substring match on
+  `evolution` would read those daemons as an open mailbox and drop every mail
+  mirror on a stock GNOME session.
 - Presence is app-level. A notification from a second account that exists only
   on the source device is also skipped on a receiver that has the app
   installed or running.
@@ -958,8 +989,9 @@ player. Quickshell's media widget discovers it like any other player.
 - Sealed `media_state` messages carry session id, app, title, artist, album,
   duration, position, rate, playing state, capabilities, and optional artwork.
 - Sealed `media_command` messages carry play, pause, play_pause, next, previous,
-  stop, seek, and volume. Commands older than 30 seconds are ignored, so a
-  mailbox replay cannot pause or skip a track unexpectedly.
+  stop, seek, and volume. Commands whose authenticated outer `ts` is more than
+  30 seconds old are ignored, so a mailbox replay cannot pause or skip a track
+  unexpectedly. The unauthenticated `relay_ts` is not an expiry input.
 - The desktop daemon exports one MPRIS player per source device at
   `org.mpris.MediaPlayer2.gaurpn.<device>`.
 - Position is sent on state changes only. The MPRIS `Position` property
