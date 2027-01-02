@@ -251,7 +251,7 @@ func handleIncomingCommand(
 	payload := map[string]interface{}{
 		"name":      name,
 		"exit_code": run.exitCode,
-		"output":    run.output,
+		"output":    commandResultOutput(name, status, run),
 	}
 	if status != "ok" && run.err != nil {
 		payload["error"] = run.err.Error()
@@ -261,6 +261,29 @@ func handleIncomingCommand(
 	// into this log.
 	log.Printf("[COMMAND] %s by %s: status=%s exit=%d", name, requesterLabel, status, run.exitCode)
 	sendCommandResult(peerCryptoKey, client, requesterID, requestID, op, status, payload)
+}
+
+// commandResultOutput preserves real stdout/stderr and gives silent commands a
+// useful verdict. System commands such as lock and pactl commonly print
+// nothing on success; an empty string made those results look broken in the
+// phone UI even though the desktop had run them successfully.
+func commandResultOutput(name, status string, run commandRun) string {
+	if strings.TrimSpace(run.output) != "" {
+		return run.output
+	}
+	switch status {
+	case "ok":
+		return fmt.Sprintf("%s completed successfully (exit %d).", name, run.exitCode)
+	case "timeout":
+		return fmt.Sprintf("%s timed out without producing output.", name)
+	case "failed":
+		if run.exitCode == 0 && run.err != nil {
+			return fmt.Sprintf("%s could not start or complete.", name)
+		}
+		return fmt.Sprintf("%s failed with exit code %d and no output.", name, run.exitCode)
+	default:
+		return run.output
+	}
 }
 
 // commandListing renders the book for a list reply, in file order.

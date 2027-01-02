@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -82,6 +83,7 @@ func main() {
 		fmt.Println("  gaur-share open <device> <url|file|pkg>     Open a URL, file, or app on a device")
 		fmt.Println("  gaur-share media <device> <command> [v]     Control a device's playback (play/pause/next/volume)")
 		fmt.Println("  gaur-share commands [--check]               List the commands this desktop will run for peers")
+		fmt.Println("  gaur-share unlock-secret set|clear          Configure or remove the encrypted Hyprlock password")
 		fmt.Println("  gaur-share trust <device>                   Trust a device by id or name")
 		fmt.Println("  gaur-share untrust <device>                 Revoke a trusted device")
 		fmt.Println("  gaur-share trusted                          List trusted devices and mode")
@@ -250,6 +252,33 @@ func main() {
 			value = rest[2]
 		}
 		if err := runMediaCommand(cfg, rest[0], rest[1], value); err != nil {
+			fmt.Fprintln(os.Stderr, "error: "+singleLineDisplayName(err.Error()))
+			os.Exit(1)
+		}
+	case "unlock-secret":
+		if len(args) != 2 || (args[1] != "set" && args[1] != "clear") {
+			fmt.Fprintln(os.Stderr, "Usage: gaur-share unlock-secret set|clear")
+			os.Exit(2)
+		}
+		var err error
+		if args[1] == "set" {
+			err = runUnlockSecretSet(os.Stdin, os.Stderr)
+		} else {
+			err = runUnlockSecretClear()
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: "+singleLineDisplayName(err.Error()))
+			os.Exit(1)
+		}
+	case "unlock-local":
+		// Internal allowlist target. The remote command protocol still decides
+		// whether a peer may run it; this helper only handles local credential
+		// decryption and Hyprlock input after the existing trust checks pass.
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "Usage: gaur-share unlock-local")
+			os.Exit(2)
+		}
+		if err := runDesktopUnlock(context.Background()); err != nil {
 			fmt.Fprintln(os.Stderr, "error: "+singleLineDisplayName(err.Error()))
 			os.Exit(1)
 		}
@@ -466,6 +495,6 @@ func main() {
 		}
 		fmt.Printf("Only trusted devices: %s\n", args[1])
 	default:
-		log.Fatalf("Unknown command: %s. Valid commands: daemon, list, send, browse, fetch, screenshot, send-text, pair, ui, notify, ask, cam, open, trust, untrust, trusted, trust-mode", args[0])
+		log.Fatalf("Unknown command: %s. Valid commands: daemon, list, send, browse, fetch, screenshot, send-text, pair, ui, notify, ask, cam, open, commands, unlock-secret, trust, untrust, trusted, trust-mode", args[0])
 	}
 }

@@ -1739,6 +1739,80 @@ program the config does not already name.
 - `gaur-share commands` lists the file; `gaur-share commands --check` validates
   it and exits non-zero on any problem.
 
+### Hyprlock unlock (opt-in)
+
+Hyprland 0.57.2 with Hyprlock and `wtype` can unlock through the same trusted
+command path. Configure the credential once from an interactive terminal:
+
+```bash
+gaur-share unlock-secret set       # prompts twice with echo disabled
+gaur-share unlock-secret clear     # removes the credential and its key
+```
+
+Then add this entry to `commands.json`, replacing `/home/you` with the actual
+home directory. The path is exec'd directly, so `~` is not expanded. Restart
+the daemon after editing the allowlist or replacing the binary.
+
+```json
+{
+  "name": "unlock",
+  "description": "Unlock Hyprlock with the stored desktop password",
+  "argv": ["/home/you/.local/bin/gaur-share", "unlock-local"],
+  "timeout_s": 40
+}
+```
+
+`unlock-secret set` keeps the plaintext password in memory only. It writes
+`~/.config/gaur-share/unlock.env.enc`, containing a versioned AES-256-GCM
+envelope with a fresh random nonce, and `~/.config/gaur-share/unlock.key`, a
+separate random 32-byte key. Both files are mode `600`, the directory is
+tightened to `700`, and password changes reuse the existing key with a fresh
+nonce. Home resolution must produce an absolute path; there is no
+current-directory fallback. Reads reject symlinks, oversized files, changed
+file identities, and group/other permissions. An empty
+`unlock.credential.lock` serializes setup, decryption, and clearing so
+concurrent operations cannot pair mismatched files.
+
+Passwords must be 1–1024 bytes of printable UTF-8; control characters are
+rejected so `wtype` cannot interpret them as Return, Tab, Escape, or another
+key. The daemon needs a UTF-8 locale for non-ASCII passwords. Production uses
+only `/usr/bin/hyprctl`, `/usr/bin/wtype`, and `/usr/bin/hyprlock`; every file
+and parent directory must be root-owned and not group/world writable. Inherited
+`PATH` cannot substitute another executable.
+
+The allowlisted helper performs no decryption at daemon startup. On each
+request it:
+
+1. Requires absolute-path `hyprctl -j locked` to report an explicit `true` and
+   finds exactly one Hyprlock process with the same UID, `/usr/bin/hyprlock`
+   executable, and `HYPRLAND_INSTANCE_SIGNATURE`. An unlocked desktop,
+   ambiguous process, or another locker fails closed before the key or
+   ciphertext is read.
+2. Reads and decrypts the credential under the credential lock, then checks
+   the lock state and process identity again.
+3. Runs one absolute-path `wtype -d 12 - -k Return` process. The password is
+   stdin only; it never appears in argv, the environment, logs, or relay
+   payloads. Return shares that virtual-keyboard session. Hyprlock's
+   unauthenticated `SIGUSR1` unlock is deliberately unused.
+4. Checks lock state every 20 ms during input, allows 25 ms to reap a clean
+   exit, and kills the input process group on a transition or monitoring error.
+   Linux `Pdeathsig` also kills input if the helper itself is terminated. An
+   independent unlock can still race the next keystroke, so partial input is
+   possible; the returned error says so explicitly. Do not unlock locally while
+   a remote attempt is running.
+5. Holds an inter-process attempt lock, records a persistent 30-second cooldown
+   before sending input, and bounds the attempt to 30 seconds. It reports
+   success only after Hyprland reports the session unlocked. A wrong password
+   or missing virtual-keyboard support returns a failed command.
+
+This is encrypted-at-rest storage, not protection from a compromised user
+account. Anyone who reads both local files, or runs code as the same user while
+the session is unlocked, can recover or use the credential. The existing
+trusted-device, replay, rate-limit, and sealed-reply checks are therefore the
+remote authorization boundary. Repeated wrong passwords still count toward
+`pam_faillock`; the cooldown prevents rapid retry storms but does not make a
+wrong credential safe to retry. No wire-format change is introduced.
+
 ### Protocol
 
 One sealed kind, `command`, with an `op` field. It is addressed by
@@ -1761,6 +1835,15 @@ The reply is sealed kind `command_result` with `request_id`, `op`, `status`,
 `ts`, and then either `commands` (for `list`) or `name`, `exit_code`, `output`,
 `error` (for `run`). `status` is one of `ok`, `denied`, `unknown`,
 `unsupported`, `rate_limited`, `timeout`, `failed`.
+
+Real stdout/stderr is preserved. When a successful, failed, or timed-out
+command is silent, the desktop returns an explicit verdict such as `lock
+completed successfully (exit 0).` instead of an empty output field. The phone
+has the same fallback for older desktops. Catalog requests time out after 15
+seconds; run requests allow 125 seconds, covering the desktop's 120-second
+maximum plus reply time. A missing run reply produces a dismissible warning
+that the desktop may still have executed the command, rather than clearing the
+result silently.
 
 ### Limits and what is refused
 

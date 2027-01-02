@@ -85,6 +85,7 @@ fun RemoteCommandsScreen(
     var loading by remember(peer.id) { mutableStateOf(true) }
     var running by remember(peer.id) { mutableStateOf<String?>(null) }
     var outcome by remember(peer.id) { mutableStateOf<RemoteCommand.Outcome?>(null) }
+    var commandNote by remember(peer.id) { mutableStateOf<String?>(null) }
     var shotNote by remember(peer.id) { mutableStateOf<String?>(null) }
     var shotBusy by remember(peer.id) { mutableStateOf(false) }
     var screenNote by remember(peer.id) { mutableStateOf<String?>(null) }
@@ -108,7 +109,12 @@ fun RemoteCommandsScreen(
             scope.launch {
                 running = name
                 outcome = null
-                outcome = RelayManager.runRemoteCommand(context, peer, name)
+                commandNote = null
+                val result = RelayManager.runRemoteCommand(context, peer, name)
+                outcome = result
+                if (result == null) {
+                    commandNote = commandNoReplyMessage(peer.name, name)
+                }
                 running = null
             }
         }
@@ -163,6 +169,7 @@ fun RemoteCommandsScreen(
                                 scope.launch {
                                     loading = true
                                     outcome = null
+                                    commandNote = null
                                     catalog = RelayManager.requestCommandCatalog(context, peer)
                                     loading = false
                                 }
@@ -232,6 +239,12 @@ fun RemoteCommandsScreen(
             )
             BenchDivider()
             BenchSectionHeader("Commands")
+            commandNote?.let { note ->
+                CommandLocalNotice(
+                    message = note,
+                    onDismiss = { commandNote = null },
+                )
+            }
             outcome?.let { result ->
                 CommandOutcomePanel(
                     peerName = peer.name,
@@ -379,6 +392,37 @@ private fun CommandNotice(
     }
 }
 
+@Composable
+private fun CommandLocalNotice(
+    message: String,
+    onDismiss: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(scheme.surfaceContainerHigh)
+            .border(1.dp, scheme.outlineVariant, RoundedCornerShape(12.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("No command reply", style = BenchType.Data, color = scheme.onSurface)
+                Text(message, style = BenchType.Caption, color = scheme.error)
+            }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Dismiss", style = BenchType.Caption)
+            }
+        }
+    }
+}
+
 /**
  * The result of one run. Output is selectable because the interesting case is
  * a script that printed an error the user wants to copy somewhere.
@@ -399,6 +443,7 @@ private fun CommandOutcomePanel(
         RemoteCommand.Status.TIMEOUT -> "Timed out" to scheme.error
         RemoteCommand.Status.FAILED -> "Exited " + outcome.exitCode to scheme.error
     }
+    val outputText = commandOutcomeText(outcome)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -428,7 +473,7 @@ private fun CommandOutcomePanel(
         outcome.error?.let { error ->
             Text(error, style = BenchType.Caption, color = scheme.error)
         }
-        if (outcome.output.isNotBlank()) {
+        if (outputText.isNotBlank()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -437,14 +482,12 @@ private fun CommandOutcomePanel(
             ) {
                 SelectionContainer {
                     Text(
-                        outcome.output.trimEnd(),
+                        outputText,
                         style = BenchType.Data.copy(fontSize = 12.sp, fontWeight = FontWeight.Normal),
                         color = scheme.onSurfaceVariant,
                     )
                 }
             }
-        } else if (outcome.status == RemoteCommand.Status.OK) {
-            Text("No output.", style = BenchType.Caption, color = scheme.onSurfaceVariant)
         }
     }
 }

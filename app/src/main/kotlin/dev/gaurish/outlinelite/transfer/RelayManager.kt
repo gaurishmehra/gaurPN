@@ -117,13 +117,15 @@ object RelayManager {
     /** One listing round trip; a lost reply becomes a retryable UI error. */
     private const val BROWSE_TIMEOUT_MS = 10_000L
 
+    /** Catalog replies are small and should arrive promptly. */
+    private const val COMMAND_LIST_TIMEOUT_MS = 15_000L
+
     /**
-     * One command round trip. The target's own per-entry timeout is up to
-     * 120 s, but the default entry finishes in seconds; this bound is for the
-     * reply frame, not for the script. A long script answers `timeout` from
-     * the target instead of leaving the phone waiting.
+     * Run replies get five seconds beyond the desktop's maximum 120 s command
+     * timeout. If the phone still times out, the UI says the desktop may have
+     * run the command rather than silently clearing the result.
      */
-    private const val COMMAND_TIMEOUT_MS = 15_000L
+    private const val COMMAND_RUN_TIMEOUT_MS = 125_000L
 
     /** Live screen requests use the same two-minute accept window as camera. */
     private const val SCREEN_REQUEST_TTL_MS = 120_000L
@@ -3019,7 +3021,7 @@ object RelayManager {
         val requestId = sendCommandFrame(context, target, RemoteCommand.OP_LIST, null, pending)
             ?: return null
         return try {
-            withTimeoutOrNull(COMMAND_TIMEOUT_MS) { deferred.await() }
+            withTimeoutOrNull(COMMAND_LIST_TIMEOUT_MS) { deferred.await() }
         } finally {
             pendingCommandReplies.remove(requestId)
         }
@@ -3045,7 +3047,7 @@ object RelayManager {
             context, target, RemoteCommand.OP_RUN, name, pending,
         ) ?: return null
         return try {
-            withTimeoutOrNull(COMMAND_TIMEOUT_MS) { deferred.await() }
+            withTimeoutOrNull(COMMAND_RUN_TIMEOUT_MS) { deferred.await() }
         } finally {
             pendingCommandReplies.remove(requestId)
         }

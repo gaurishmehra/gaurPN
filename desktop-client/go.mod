@@ -6,6 +6,7 @@ require (
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/gorilla/websocket v1.5.3
 	golang.org/x/crypto v0.58.0
+	golang.org/x/term v0.47.0
 	relaylink v0.0.0
 )
 

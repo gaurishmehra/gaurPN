@@ -20,3 +20,13 @@ desktop-client/gaur-share
 desktop-client/gaur-share.exe
 server/relay/gaur-relay
 __pycache__/
+
+# Local credentials and runtime unlock state
+.env
+.env.*
+!.env.example
+*.key
+unlock.env.enc
+unlock.credential.lock
+unlock.attempt
+unlock.lock

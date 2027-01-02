@@ -459,13 +459,21 @@ gaur-share commands
 
 # Validate ~/.config/gaur-share/commands.json and exit non-zero on a problem
 gaur-share commands --check
+
+# One-time setup for the opt-in Hyprlock unlock command (no echo)
+gaur-share unlock-secret set
+
+# Remove the encrypted password and its local key
+gaur-share unlock-secret clear
 ```
+
+Remote Hyprlock unlock uses the existing trusted-command allowlist; the allowlist entry is in [the protocol guide](docs/FILE_SHARING.md#hyprlock-unlock-opt-in). Setup stores only `unlock.env.enc` (AES-256-GCM ciphertext) and a separate random `unlock.key`, both mode `600` under `~/.config/gaur-share`. The helper decrypts only after Hyprland confirms an active Hyprlock session, then sends the password to root-owned `/usr/bin/wtype` over stdin. Do not unlock locally while a remote attempt is running; monitoring stops later keystrokes on a lock transition but cannot retract partial input. Anyone who obtains both files or controls your user session can defeat this local protection, so treat the trusted-phone command as permission to unlock the desktop.
 
 #### On Android (`gaurPN`)
 1. In gaurPN, edit your active server profile to set your **Cluster Token** and relay address (`198.51.100.1:9876`).
 2. When connected to the VPN, the **Cluster Devices** card displays online peers.
 3. Tap any peer to pick a file and send it. Incoming files stream straight into your device's `Downloads` folder.
-   The terminal icon on a desktop's row opens **Desktop**: ask it for a screenshot, watch its live screen after approving the desktop prompt, or run one of the scripts it allows. The desktop owns the command list, the phone never sends a shell command, and command output and screenshots come back as ordinary transfers. Live video uses its own encrypted pipe and stops when the viewer closes.
+   The terminal icon on a desktop's row opens **Desktop**: ask it for a screenshot, watch its live screen after approving the desktop prompt, or run one of the scripts it allows. The desktop owns the command list, the phone never sends a shell command, and command output and screenshots come back as ordinary transfers. Silent commands return an explicit success, failure, or timeout message; a missing reply warns that the desktop may still have run the command. Live video uses its own encrypted pipe and stops when the viewer closes.
 4. **Settings → Camera** enables camera requests from trusted devices, picks the default quality tier (1080p/720p/360p) and lens, and offers auto-accept for trusted devices. **Allow screen sharing** separately permits phone-screen requests. Their notification and in-app card use **Review** to open the system MediaProjection consent directly, with Decline still available; there is no second app-level Accept. The camera permission is requested with the camera toggle.
 
 ### 4. Clipboard Sync
