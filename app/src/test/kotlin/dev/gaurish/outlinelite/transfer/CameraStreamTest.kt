@@ -247,6 +247,25 @@ class CameraStreamTest {
     }
 
     @Test
+    fun localStopNoticeIncludesRequesterAndParses() {
+        val session = CameraStream.sessionId(peerKey, requestId)
+        val json = CameraStream.buildStop(
+            requestId = requestId,
+            sessionId = session,
+            requesterId = "reqdev-1234",
+            ts = 1_767_225_300_000L,
+        )
+        val parsed = CameraStream.parseControl(json)!!
+        assertEquals(CameraAction.STOP, parsed.action)
+        assertEquals(requestId, parsed.requestId)
+        assertEquals(session, parsed.sessionId)
+        assertEquals("reqdev-1234", parsed.requesterId)
+        assertEquals(1_767_225_300_000L, parsed.ts)
+        assertNull(parsed.on)
+        assertNull(parsed.tier)
+    }
+
+    @Test
     fun malformedControlsAreDropped() {
         // Bad request id / session id / action.
         assertNull(
@@ -281,5 +300,24 @@ class CameraStreamTest {
                 JSONObject(control("action" to "stop").toString()).apply { remove("ts") },
             ),
         )
+    }
+
+    @Test
+    fun senderPipeUrlOptsIntoLowLatencyInEitherDialOrder() {
+        val session = CameraStream.sessionId(peerKey, requestId)
+        assertEquals(
+            "http://127.0.0.1:9876/pipe?transfer_id=$session&role=sender&flush=1",
+            CameraStream.senderPipeUrl("127.0.0.1:9876", session),
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            CameraStream.senderPipeUrl("127.0.0.1:9876", "not-a-session")
+        }
+    }
+
+    @Test
+    fun liveConnectionFailsDeadWritesWithoutPolling() {
+        assertEquals(130_000, LiveConnection.client.writeTimeoutMillis)
+        assertEquals(0, LiveConnection.client.readTimeoutMillis)
+        assertEquals(0, LiveConnection.client.pingIntervalMillis)
     }
 }

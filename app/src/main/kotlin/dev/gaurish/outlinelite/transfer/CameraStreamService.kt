@@ -1,5 +1,6 @@
 package dev.gaurish.outlinelite.transfer
 
+import android.app.Activity
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -9,17 +10,21 @@ import android.hardware.display.DisplayManager
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.net.Uri
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import android.util.Range
+import android.util.DisplayMetrics
 import android.util.Size
 import android.view.Display
+import android.hardware.display.VirtualDisplay
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -40,12 +45,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlin.math.max
-import kotlin.math.min
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Call
@@ -57,6 +59,7 @@ import okio.BufferedSink
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The phone side of a camera stream: CameraX feeds sensor-native frames into
@@ -70,10 +73,9 @@ import java.util.concurrent.atomic.AtomicLong
  * rotation controls live here too, and the desktop's `cam_control` routes
  * through the same apply functions the in-app screen uses.
  *
- * Teardown is event-driven: the Stop action, a `cam_control` stop, or the
- * pipe socket closing (desktop hang-up, relay 504/409, tunnel drop) all land
- * in one place. There are no timers — the relay's own pipe session lifetime
- * is the only deadline, and it surfaces as a socket error here.
+ * Teardown is event-driven: the Stop action, a `cam_control` stop, link-state
+ * loss, or the pipe socket closing (desktop hang-up, relay 504/409, tunnel
+ * drop) all land in one place. I/O deadlines are backstops, not session timers.
  *
  * The request slot is held from accept until teardown, so a second camera
  * request or a fetch is answered busy while this session lives.
@@ -87,6 +89,10 @@ class CameraStreamService : Service() {
     private val stopping = AtomicBoolean(false)
     private val tornDown = AtomicBoolean(false)
 
+    /** Set only by the local Stop intent, never by transport or codec failure. */
+    @Volatile
+    private var peerStopRequested = false
+
     /**
      * True once the encoder, the camera, and the writer pipe are all up. A
      * control that beats the startup window is dropped rather than racing
@@ -96,13 +102,17 @@ class CameraStreamService : Service() {
     private var sessionReady = false
 
     /**
-     * Pacing between the encoder and the socket. At most two frames buffer;
-     * a full queue drops the incoming frame and asks the encoder for a sync
-     * frame. The queue carries plaintext frames: the frame index (and so the
-     * AAD) is only assigned when a frame is actually written, so dropped
-     * frames never consume an index.
+     * Pacing between the encoder and the socket. Predictive frames are dropped
+     * only while waiting for a sync frame, which always displaces stale frames.
+     * The AAD index is assigned only when a frame is actually written.
      */
-    private val frameQueue = Channel<ByteArray>(capacity = FRAME_QUEUE_CAPACITY, onBufferOverflow = BufferOverflow.SUSPEND)
+    private val framePacer = CameraFramePacer(FRAME_QUEUE_CAPACITY, CameraGeometry.SYNC_REQUEST_FRAME_GAP)
+
+    /** Codec configuration is sent before the next access unit, never dropped. */
+    private val pendingCsd = AtomicReference<ByteArray?>(null)
+
+    /** Output buffers in this encoder generation; the first is always sync. */
+    private val encoderOutputFrames = AtomicLong(0L)
 
     /** Count of frames sent so far; the AAD frame index, starting at the csd. */
     private val sentFrames = AtomicLong(0L)
@@ -134,7 +144,8 @@ class CameraStreamService : Service() {
 
     /** The stable origin id of the viewer; matches the devices-card peer row. */
     private var requesterOriginId: String = ""
-    private var tier: CameraTier = CameraTier.HIGH
+
+    private var tier: CameraTier = CameraTier.BALANCED
 
     /** Capture rate, 30 or 60; 60 doubles the encoder bitrate. Phone-local. */
     private var fps = CameraGeometry.FPS_30
@@ -157,6 +168,13 @@ class CameraStreamService : Service() {
     private val targetBitrate = AtomicInteger(0)
     private val currentBitrate = AtomicInteger(0)
     private val cleanWrites = AtomicInteger(0)
+    private var lastLatencyStepAt = 0L
+    private var lastSyncRequestAt = 0L
+    @Volatile
+    private var latencyFeedbackActive = false
+    @Volatile
+    private var lastLatencyReportAt = 0L
+    private val latencyRecovery = CameraGeometry.LatencyRecovery(CameraGeometry.LATENCY_RECOVERY_MS)
 
     /**
      * Clockwise rotation baked into the stream by the GL pipeline, computed
@@ -171,12 +189,25 @@ class CameraStreamService : Service() {
     private var encoderThread: HandlerThread? = null
     private var writerCall: Call? = null
     private var writerJob: Job? = null
+    private var linkWatchJob: Job? = null
 
     /** The GL rotation stage between the camera and the encoder. */
     private var glPipeline: CameraGLPipeline? = null
 
     /** The local display Preview use case, while the preview screen is up. */
     private var displayPreview: Preview? = null
+
+    /** True for MediaProjection screen capture instead of a camera source. */
+    private var screenShare = false
+    private var timestampsEnabled = false
+    private var projectionResultCode = 0
+    private var projectionData: Intent? = null
+    private var mediaProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var screenWidth = 0
+    private var screenHeight = 0
+    private var screenDpi = 0
 
     /** True once this session learned the sensor refuses the pinned fps range. */
     private var aeFallback = false
@@ -193,8 +224,9 @@ class CameraStreamService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> handleStart(intent)
-            // ACTION_STOP and any stray delivery: the session ends. A stop
-            // intent that arrives with no live session is a no-op teardown.
+            ACTION_STOP -> stopSession(notifyPeer = true)
+            // A stray delivery still ends the session, but is not evidence of
+            // an explicit user Stop and therefore sends no peer notice.
             else -> stopSession()
         }
         // A stream must not resurrect itself: after process death the desktop
@@ -233,6 +265,11 @@ class CameraStreamService : Service() {
             stopSession()
             return
         }
+        peerStopRequested = false
+        screenShare = intent.getBooleanExtra(EXTRA_SCREEN_SHARE, false)
+        timestampsEnabled = intent.getBooleanExtra(EXTRA_CLOCK_SYNC, false)
+        projectionResultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, 0)
+        projectionData = projectionDataFrom(intent)
         requesterId = intent.getStringExtra(EXTRA_REQUESTER_ID) ?: ""
         requesterName = intent.getStringExtra(EXTRA_REQUESTER_NAME) ?: ""
         requesterOriginId = intent.getStringExtra(EXTRA_REQUESTER_ORIGIN_ID) ?: ""
@@ -267,7 +304,7 @@ class CameraStreamService : Service() {
         val quality = runCatching {
             TransferSettingsRepository.getCameraQuality(this)
         }.getOrDefault(TransferSettingsRepository.CAMERA_QUALITY_DEFAULT)
-        tier = CameraTier.fromWire(quality) ?: CameraTier.HIGH
+        tier = CameraTier.fromWire(quality) ?: CameraTier.BALANCED
         val lensWire = runCatching {
             TransferSettingsRepository.getCameraLens(this)
         }.getOrDefault(TransferSettingsRepository.CAMERA_LENS_DEFAULT)
@@ -287,7 +324,28 @@ class CameraStreamService : Service() {
         }
         relayHost = host
         this.relayToken = relayToken
-        camKey = CameraStream.cameraKey(peerCryptoKey, sessionId!!)
+        camKey = if (screenShare) {
+            ScreenStream.screenKey(peerCryptoKey, sessionId!!)
+        } else {
+            CameraStream.cameraKey(peerCryptoKey, sessionId!!)
+        }
+
+        if (screenShare) {
+            val data = projectionData
+            if (projectionResultCode != Activity.RESULT_OK || data == null) {
+                stopSession()
+                return
+            }
+            val projection = getSystemService(MediaProjectionManager::class.java)
+                ?.getMediaProjection(projectionResultCode, data)
+            if (projection == null) {
+                stopSession()
+                return
+            }
+            mediaProjection = projection
+            bindScreenAndEncode(projection)
+            return
+        }
 
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
@@ -331,11 +389,29 @@ class CameraStreamService : Service() {
         }
         rotationDeg = defaultRotation()
         pipeline.setRotation(rotationDeg)
+        startEncoderAndAttach()
+        startWriterAndPublish()
+    }
+
+    /** Starts the encoder and attaches its input surface to the GL stage. */
+    private fun startEncoderAndAttach() {
         startEncoder()
         val encoderInput = encoderSurface ?: throw IllegalStateException("encoder has no input surface")
-        pipeline.attachEncoderSurface(encoderInput)
+        glPipeline?.attachEncoderSurface(encoderInput)
+    }
+
+    /** Starts the writer, link watch, and public session state. */
+    private fun startWriterAndPublish() {
         startWriter()
         sessionReady = true
+        linkWatchJob = serviceScope.launch {
+            RelayConnection.linkState.collect { alive ->
+                if (!alive) {
+                    Log.i(TAG, "Camera relay link lost; stopping session")
+                    stopSession()
+                }
+            }
+        }
         CameraSessionState.streaming(
             requesterName = requesterName.ifBlank { requesterId },
             requesterOriginId = requesterOriginId,
@@ -343,7 +419,55 @@ class CameraStreamService : Service() {
             fps = fps,
             lens = lens,
             rotationDeg = rotationDeg,
+            screenShare = screenShare,
         )
+    }
+
+    /** Feeds a MediaProjection VirtualDisplay through the existing GL pipeline. */
+    @Suppress("DEPRECATION")
+    private fun bindScreenAndEncode(projection: MediaProjection) {
+        val pipeline = CameraGLPipeline(onError = { stopSession() })
+        if (!pipeline.start()) {
+            pipeline.release()
+            stopSession()
+            return
+        }
+        glPipeline = pipeline
+        val display = getSystemService(DisplayManager::class.java)
+            ?.getDisplay(Display.DEFAULT_DISPLAY)
+            ?: throw IllegalStateException("no default display")
+        val metrics = DisplayMetrics()
+        display.getRealMetrics(metrics)
+        screenWidth = metrics.widthPixels
+        screenHeight = metrics.heightPixels
+        screenDpi = metrics.densityDpi
+        rotationDeg = displayRotationDeg()
+        pipeline.setRotation(rotationDeg)
+        pipeline.setCameraBufferSize(screenWidth, screenHeight)
+        aspect = CameraGeometry.CameraAspect.FIT
+        pipeline.setAspect(aspect)
+        startEncoderAndAttach()
+
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopSession()
+            }
+        }
+        projectionCallback = callback
+        projection.registerCallback(callback, mainHandler)
+        val surface = pipeline.cameraSurface()
+            ?: throw IllegalStateException("screen pipeline has no input surface")
+        virtualDisplay = projection.createVirtualDisplay(
+            "gaur-screen",
+            screenWidth,
+            screenHeight,
+            screenDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            surface,
+            null,
+            mainHandler,
+        )
+        startWriterAndPublish()
     }
 
     // ------------------------------------------------------------- encoder
@@ -351,20 +475,25 @@ class CameraStreamService : Service() {
     /**
      * Creates and starts the HEVC encoder for the current tier, fps, and
      * rotation: CBR at the tier bitrate (doubled at 60 fps), an i-frame
-     * every 2 s, no B-frames (lowest latency), low-latency mode on API 30+,
+     * every 1 s, no B-frames (lowest latency), low-latency mode on API 30+,
      * and the tier's exact size and frame rate — swapped at 90/270 so the
      * rotated frame lands in a portrait surface. Frame 0 is the csd the
      * encoder reports through INFO_OUTPUT_FORMAT_CHANGED.
      */
     private fun startEncoder() {
-        // The ladder's ceiling for this generation: the tier's bitrate
-        // (doubled at 60 fps). The applied value starts at the ceiling; a
-        // fresh encoder begins at its configured format bitrate.
-        val bitrate = CameraGeometry.encoderBitrate(tier, fps)
-        targetBitrate.set(bitrate)
+        // The tier target is only the recovery ceiling. A replacement encoder
+        // keeps any lower value adaptive control already reached, so a tier or
+        // rotation change cannot refill a congested link at the tier maximum.
+        val tierBitrate = CameraGeometry.encoderBitrate(tier, fps)
+        val bitrate = CameraGeometry.startupBitrate(tierBitrate, currentBitrate.get())
+        targetBitrate.set(tierBitrate)
         currentBitrate.set(bitrate)
         cleanWrites.set(0)
-        lastSyncRequestFrame = 0L
+        latencyRecovery.reset()
+        lastSyncRequestAt = 0L
+        framePacer.reset()
+        pendingCsd.set(null)
+        encoderOutputFrames.set(0)
         val thread = HandlerThread("gaur-camera-encoder").apply { start() }
         encoderThread = thread
         val handler = Handler(thread.looper)
@@ -379,7 +508,7 @@ class CameraStreamService : Service() {
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
             )
-            setInteger(MediaFormat.KEY_BIT_RATE, CameraGeometry.encoderBitrate(tier, fps))
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, IFRAME_INTERVAL_SECONDS)
             setInteger(
@@ -403,12 +532,13 @@ class CameraStreamService : Service() {
 
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
                 if (generation != encoderGeneration) return
-                // Frame 0: the Annex-B VPS/SPS/PPS that lets the receiver
-                // configure its decoder before any sample arrives.
+                // The Annex-B VPS/SPS/PPS goes out before the next access
+                // unit, independently of the predictive-frame drop policy.
                 val csd = format.getByteBuffer("csd-0") ?: return
                 val bytes = ByteArray(csd.remaining())
                 csd.get(bytes)
-                enqueueFrame(bytes)
+                if (generation != encoderGeneration) return
+                pendingCsd.set(bytes)
             }
 
             override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
@@ -432,7 +562,25 @@ class CameraStreamService : Service() {
                 val bytes = ByteArray(buffer.remaining())
                 buffer.get(bytes)
                 runCatching { codec.releaseOutputBuffer(index, false) }
-                enqueueFrame(bytes)
+                val first = encoderOutputFrames.incrementAndGet() == 1L
+                val sync = first || info.flags and SYNC_FRAME_FLAG != 0
+                val outgoing = if (screenShare || !timestampsEnabled) {
+                    bytes
+                } else {
+                    runCatching {
+                        val sample = LiveTimestamp.sample(
+                            presentationUs = info.presentationTimeUs,
+                            captureClockUs = SystemClock.uptimeMillis() * 1_000L,
+                            encodeClockUs = SystemClock.elapsedRealtimeNanos() / 1_000L,
+                            unixMs = System.currentTimeMillis(),
+                        )
+                        LiveTimestamp.attach(bytes, sample)
+                    }.getOrElse { error ->
+                        Log.w(TAG, "Camera timestamp attach failed: ${error.javaClass.simpleName}")
+                        bytes
+                    }
+                }
+                enqueueFrame(outgoing, sync, generation)
             }
 
             override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
@@ -447,46 +595,35 @@ class CameraStreamService : Service() {
         encoderSurface = surface
     }
 
-    /** Paces one encoded frame into the bounded queue; drops on a full queue. */
-    private fun enqueueFrame(frame: ByteArray) {
-        if (frameQueue.trySend(frame).isFailure) {
-            // The socket is behind; drop this frame. The receiver needs a
-            // keyframe to resynchronize — but asking for one on EVERY drop
-            // is an IDR storm that multiplies the wire rate exactly when
-            // the path is already saturated, so at most one request per
-            // SYNC_REQUEST_FRAME_GAP frames (~0.5 s at 30 fps).
-            val sent = sentFrames.get()
-            if (sent - lastSyncRequestFrame >= SYNC_REQUEST_FRAME_GAP) {
-                lastSyncRequestFrame = sent
-                runCatching {
-                    codec?.setParameters(
-                        Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) },
-                    )
-                }
+    /** Offers one access unit to the sync-aware pacer and acts on congestion. */
+    private fun enqueueFrame(frame: ByteArray, syncFrame: Boolean, generation: Int) {
+        if (generation != encoderGeneration) return
+        when (framePacer.offer(frame, syncFrame)) {
+            CameraFrameOffer.CONGESTED -> {
+                adaptiveStepDown()
+                requestSyncFrame()
             }
-            // Backpressure is also the congestion signal: the socket could
-            // not keep up with this frame, so the bitrate steps down before
-            // the buffers along the path turn into seconds of delay.
-            adaptiveStepDown()
+            CameraFrameOffer.SYNC_REQUEST -> requestSyncFrame()
+            else -> Unit
         }
     }
 
-    /** Frame index of the last forced sync request; guards the IDR storm. */
-    @Volatile
-    private var lastSyncRequestFrame = 0L
+    /** Requests a fresh reference frame without restarting the encoder. */
+    private fun requestSyncFrame() {
+        runCatching {
+            codec?.setParameters(
+                Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) },
+            )
+        }
+    }
 
     // ------------------------------------------------ adaptive bitrate
 
-    /**
-     * Steps the encoder down on backpressure: 0.6x, floored at
-     * [MIN_STREAM_BITRATE]. A compare-and-set decides the race between the
-     * encoder thread's drops and the writer's recoveries; the loser sees the
-     * value already moved and does nothing.
-     */
+    /** Steps down once per congestion episode using the tier-relative ladder. */
     private fun adaptiveStepDown() {
         val now = currentBitrate.get()
         if (now <= 0) return
-        val next = max(MIN_STREAM_BITRATE, (now * 0.6f).toInt())
+        val next = CameraGeometry.adaptiveDownBitrate(now, targetBitrate.get())
         if (next >= now) return
         if (!currentBitrate.compareAndSet(now, next)) return
         cleanWrites.set(0)
@@ -495,18 +632,20 @@ class CameraStreamService : Service() {
     }
 
     /**
-     * Steps the encoder back up after [ADAPTIVE_RECOVERY_FRAMES] clean
-     * writes, capped at the tier's target. Recovery is deliberately slower
-     * than backoff (roughly a full second of clean flow at 30 fps), so a
-     * path hovering at capacity converges low instead of thrashing.
+     * Steps back up after [CameraGeometry.ADAPTIVE_RECOVERY_FRAMES] clean
+     * writes, about one second at 30 fps, capped at the tier's target.
      */
     private fun adaptiveStepUpMaybe() {
-        if (cleanWrites.incrementAndGet() < ADAPTIVE_RECOVERY_FRAMES) return
+        if (latencyFeedbackActive) {
+            if (SystemClock.uptimeMillis() - lastLatencyReportAt <= 6_000L) return
+            latencyFeedbackActive = false
+        }
+        if (cleanWrites.incrementAndGet() < CameraGeometry.ADAPTIVE_RECOVERY_FRAMES) return
         cleanWrites.set(0)
         val cap = targetBitrate.get()
         val now = currentBitrate.get()
         if (now <= 0 || now >= cap) return
-        val next = min(cap, (now * 1.25f).toInt())
+        val next = CameraGeometry.adaptiveUpBitrate(now, cap)
         if (next <= now) return
         if (!currentBitrate.compareAndSet(now, next)) return
         applyStreamBitrate(next)
@@ -521,6 +660,34 @@ class CameraStreamService : Service() {
                 Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate) },
             )
         }
+    }
+
+    /** Applies synchronized delay feedback without restarting the encoder. */
+    private fun applyLatency(delayMs: Long, rttMs: Long) {
+        if (stopping.get() || !sessionReady) return
+        val now = SystemClock.uptimeMillis()
+        latencyFeedbackActive = true
+        lastLatencyReportAt = now
+        val current = currentBitrate.get()
+        val target = targetBitrate.get()
+        val recoveryAllowed = latencyRecovery.stepUpAllowed(delayMs, now, current, target)
+        val syncRequested = CameraGeometry.latencyNeedsSync(delayMs) && now - lastSyncRequestAt >= 1_000L
+        if (syncRequested) {
+            lastSyncRequestAt = now
+            requestSyncFrame()
+        }
+        if (now - lastLatencyStepAt < 1_500L) return
+        val action = CameraGeometry.latencyBitrateAction(delayMs, current, target)
+        val next = if (action > current && !recoveryAllowed) current else action
+        if (next == current) {
+            if (syncRequested) Log.i(TAG, "Camera latency ${delayMs}ms rtt ${rttMs}ms sync requested")
+            return
+        }
+        if (!currentBitrate.compareAndSet(current, next)) return
+        latencyRecovery.reset()
+        lastLatencyStepAt = now
+        applyStreamBitrate(next)
+        Log.i(TAG, "Camera latency ${delayMs}ms rtt ${rttMs}ms bitrate $current -> $next")
     }
 
     // -------------------------------------------------------------- camera
@@ -637,6 +804,15 @@ class CameraStreamService : Service() {
         )
     }
 
+    /** Version-safe read of the projection result intent on API 24 through 35. */
+    @Suppress("DEPRECATION")
+    private fun projectionDataFrom(intent: Intent): Intent? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(EXTRA_PROJECTION_RESULT_DATA, Intent::class.java)
+        } else {
+            intent.getParcelableExtra(EXTRA_PROJECTION_RESULT_DATA)
+        }
+
     /**
      * The display's rotation in degrees. A service has no window to ask, so
      * the default display is queried directly; its rotation is one of the
@@ -654,9 +830,8 @@ class CameraStreamService : Service() {
      * Opens the sender pipe. The request body streams sealed frames as they
      * are produced; the relay answers only after the receiver drained the
      * pipe, so a returned response — whatever its status — means the stream
-     * is over. [RelayConnection] holds the shared client: connect timeout,
-     * no read or write timeout, TCP_NODELAY, exactly what a long-lived
-     * streaming body needs.
+     * is over. [LiveConnection] keeps TCP_NODELAY and bounds connection and
+     * write stalls while leaving the long-lived response read unbounded.
      */
     private fun startWriter() {
         val host = relayHost ?: return
@@ -669,28 +844,36 @@ class CameraStreamService : Service() {
             override fun isOneShot(): Boolean = true
 
             override fun writeTo(sink: BufferedSink) {
-                while (true) {
-                    // The only pacing between the encoder and the socket: a
-                    // blocked write backpressures through the bounded queue.
-                    val frame = runBlocking { frameQueue.receive() }
+                fun writeFrame(frame: ByteArray) {
+                    // Close the race between the post-receive check and this
+                    // write: configuration always precedes the current frame.
+                    pendingCsd.getAndSet(null)?.let { pending ->
+                        if (pending !== frame) writeFrame(pending)
+                    }
                     // Assign the AAD index at write time: it counts frames
                     // that actually left the phone, in order, without gaps.
-                    val sealed = CameraStream.sealFrame(
-                        key,
-                        sessionId,
-                        sentFrames.getAndIncrement(),
-                        frame,
-                    )
+                    val index = sentFrames.getAndIncrement()
+                    val sealed = if (screenShare) {
+                        ScreenStream.sealFrame(key, sessionId, index, frame)
+                    } else {
+                        CameraStream.sealFrame(key, sessionId, index, frame)
+                    }
                     sink.write(sealed)
                     sink.flush()
-                    // A frame that left the socket cleanly is the path
-                    // breathing; the ladder counts them to recover.
                     adaptiveStepUpMaybe()
+                }
+                while (true) {
+                    // Configuration precedes the next access unit even when it
+                    // arrives while the writer is suspended on an empty queue.
+                    pendingCsd.getAndSet(null)?.let { writeFrame(it) }
+                    val frame = runBlocking { framePacer.receive() }
+                    pendingCsd.getAndSet(null)?.let { writeFrame(it) }
+                    writeFrame(frame)
                 }
             }
         }
         val request = Request.Builder()
-            .url("http://$host/pipe?transfer_id=${Uri.encode(sessionId)}&role=sender")
+            .url(CameraStream.senderPipeUrl(host, sessionId))
             .header("X-Gaur-Token", token)
             .post(body)
             .build()
@@ -732,12 +915,19 @@ class CameraStreamService : Service() {
                 CameraAction.LENS -> applyLensFlip()
                 CameraAction.TIER -> control.tier?.let { applyTier(it) }
                 CameraAction.STOP -> stopSession()
+                CameraAction.PING, CameraAction.PONG -> Unit
+                CameraAction.LATENCY -> {
+                    val delayMs = control.delayMs
+                    val rttMs = control.rttMs
+                    if (delayMs != null && rttMs != null) applyLatency(delayMs, rttMs)
+                }
             }
         }
     }
 
     /** Torch: a camera-only change; no encoder, no rebind, no restart. */
     private fun applyTorch(on: Boolean) {
+        if (screenShare) return
         if (stopping.get() || !sessionReady) return
         if (on == torchOn) return
         torchOn = on
@@ -747,6 +937,7 @@ class CameraStreamService : Service() {
 
     /** Flips the lens; a brief rebind hitch is expected and fine. */
     private fun applyLensFlip() {
+        if (screenShare) return
         if (stopping.get() || !sessionReady) return
         lens = if (lens == CameraLens.FRONT) CameraLens.BACK else CameraLens.FRONT
         CameraSessionState.lensChanged(lens)
@@ -814,6 +1005,12 @@ class CameraStreamService : Service() {
 
     /** Unbinds and rebinds the camera (lens switch, tier or fps change). */
     private fun rebindCamera() {
+        if (screenShare) {
+            // The VirtualDisplay keeps feeding the GL stage across encoder
+            // generations; only its output dimensions change with the tier.
+            glPipeline?.setCameraBufferSize(screenWidth, screenHeight)
+            return
+        }
         val provider = cameraProvider ?: return
         if (!bindCamera(provider, displayPreview)) {
             Log.w(TAG, "Camera rebind failed; stopping session")
@@ -861,11 +1058,7 @@ class CameraStreamService : Service() {
     }
 
     /** Discards stale frames left in the queue (tier, fps, or rotation change). */
-    private fun drainFrameQueue() {
-        while (frameQueue.tryReceive().isSuccess) {
-            // old-geometry frame; dropped without ever consuming an index
-        }
-    }
+    private fun drainFrameQueue() = framePacer.drain()
 
     // ------------------------------------------------------ local preview
 
@@ -877,6 +1070,7 @@ class CameraStreamService : Service() {
      * instead.
      */
     internal fun attachPreview(view: PreviewView): Boolean {
+        if (screenShare) return false
         if (Looper.myLooper() != mainHandler.looper) {
             Log.w(TAG, "attachPreview called off the main thread; ignored")
             return false
@@ -932,7 +1126,8 @@ class CameraStreamService : Service() {
      * The single entry point for every end of the session. Idempotent and
      * safe from any thread; the work happens on the main thread.
      */
-    private fun stopSession() {
+    private fun stopSession(notifyPeer: Boolean = false) {
+        if (notifyPeer) peerStopRequested = true
         if (stopping.getAndSet(true)) return
         mainHandler.post { teardown() }
     }
@@ -947,11 +1142,24 @@ class CameraStreamService : Service() {
     private fun teardown() {
         if (tornDown.getAndSet(true)) return
         sessionReady = false
+        latencyFeedbackActive = false
+        lastLatencyReportAt = 0L
+        lastLatencyStepAt = 0L
+        lastSyncRequestAt = 0L
+        latencyRecovery.reset()
         writerJob?.cancel()
         writerJob = null
         writerCall?.cancel()
         writerCall = null
-        frameQueue.close()
+        linkWatchJob?.cancel()
+        linkWatchJob = null
+        framePacer.close()
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        runCatching { projectionCallback?.let { callback -> mediaProjection?.unregisterCallback(callback) } }
+        projectionCallback = null
+        runCatching { mediaProjection?.stop() }
+        mediaProjection = null
         // Invalidates any late encoder callback before the codec goes away.
         encoderGeneration++
         // Unbind the camera first: with the use cases gone no new frame can
@@ -959,7 +1167,7 @@ class CameraStreamService : Service() {
         runCatching { cameraProvider?.unbindAll() }
         cameraProvider = null
         camera = null
-        glPipeline?.release()
+        runCatching { glPipeline?.release() }
         glPipeline = null
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
@@ -971,12 +1179,28 @@ class CameraStreamService : Service() {
         lifecycleOwner?.destroy()
         lifecycleOwner = null
         val rid = requestId
+        val sid = sessionId
+        val requester = requesterId
+        val controlKind = if (screenShare) "screen_control" else "cam_control"
+        val notifyPeer = peerStopRequested
+        peerStopRequested = false
         requestId = null
         sessionId = null
         relayToken = null
         camKey = null
+        projectionData = null
+        projectionResultCode = 0
+        screenWidth = 0
+        screenHeight = 0
+        screenDpi = 0
+        screenShare = false
+        timestampsEnabled = false
         if (rid != null) {
-            RelayManager.onCameraSessionEnded(applicationContext, rid)
+            if (notifyPeer && sid != null) {
+                RelayManager.onLocalCameraSessionEnded(applicationContext, rid, requester, sid, controlKind)
+            } else {
+                RelayManager.onCameraSessionEnded(applicationContext, rid)
+            }
         }
         // The stream's state stopped being true here. A prompt from a second
         // origin can still be inside its 120 s window while this session
@@ -1006,16 +1230,25 @@ class CameraStreamService : Service() {
         val notification = CameraRequestNotifications.buildStreamNotification(
             this,
             requesterName.ifBlank { requesterId },
+            screenShare,
         )
         val placed = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                startForeground(
-                    CameraRequestNotifications.STREAM_NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
-                )
-            } else {
-                startForeground(CameraRequestNotifications.STREAM_NOTIFICATION_ID, notification)
+            when {
+                screenShare && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                    startForeground(
+                        CameraRequestNotifications.STREAM_NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                    )
+                }
+                !screenShare && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                    startForeground(
+                        CameraRequestNotifications.STREAM_NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+                    )
+                }
+                else -> startForeground(CameraRequestNotifications.STREAM_NOTIFICATION_ID, notification)
             }
         }
         if (placed.isFailure) {
@@ -1063,17 +1296,11 @@ class CameraStreamService : Service() {
          */
         private const val IFRAME_INTERVAL_SECONDS = 1
 
+        /** MediaCodec.BUFFER_FLAG_SYNC_FRAME's stable value, without the deprecated API reference. */
+        private const val SYNC_FRAME_FLAG = 1
+
         /** The usual back sensor; only used if the bound camera reports none. */
         private const val DEFAULT_SENSOR_ORIENTATION = 90
-
-        /** The adaptive ladder's floor; below this the picture is the problem, not the link. */
-        private const val MIN_STREAM_BITRATE = 600_000
-
-        /** Clean writes before the ladder steps back up (~1 s at 30 fps). */
-        private const val ADAPTIVE_RECOVERY_FRAMES = 90
-
-        /** Minimum frames between forced sync requests; caps the IDR storm. */
-        private const val SYNC_REQUEST_FRAME_GAP = 15
 
         private val OCTET_STREAM: MediaType = "application/octet-stream".toMediaType()
 
@@ -1084,9 +1311,17 @@ class CameraStreamService : Service() {
         const val EXTRA_REQUESTER_ID = "requester_id"
         const val EXTRA_REQUESTER_NAME = "requester_name"
         const val EXTRA_REQUESTER_ORIGIN_ID = "requester_origin_id"
+        const val EXTRA_SCREEN_SHARE = "screen_share"
+        const val EXTRA_PROJECTION_RESULT_CODE = "projection_result_code"
+        const val EXTRA_PROJECTION_RESULT_DATA = "projection_result_data"
+        const val EXTRA_CLOCK_SYNC = "clock_sync"
 
         @Volatile
         private var activeService: CameraStreamService? = null
+
+        /** Ephemeral reply target for session-bound clock pings. */
+        internal val currentRequesterId: String
+            get() = activeService?.requesterId.orEmpty()
 
         /**
          * Starts one live session. The accept path runs inside a
@@ -1100,6 +1335,7 @@ class CameraStreamService : Service() {
             requesterId: String,
             requesterName: String,
             requesterOriginId: String,
+            clockSync: Boolean = false,
         ): Boolean = runCatching {
             val intent = Intent(context, CameraStreamService::class.java)
                 .setAction(ACTION_START)
@@ -1108,6 +1344,32 @@ class CameraStreamService : Service() {
                 .putExtra(EXTRA_REQUESTER_ID, requesterId)
                 .putExtra(EXTRA_REQUESTER_NAME, requesterName)
                 .putExtra(EXTRA_REQUESTER_ORIGIN_ID, requesterOriginId)
+                .putExtra(EXTRA_CLOCK_SYNC, clockSync)
+            ContextCompat.startForegroundService(context, intent)
+            true
+        }.getOrDefault(false)
+
+        /** Starts a screen session with the user's MediaProjection consent. */
+        fun startScreen(
+            context: Context,
+            requestId: String,
+            sessionId: String,
+            requesterId: String,
+            requesterName: String,
+            requesterOriginId: String,
+            resultCode: Int,
+            resultData: Intent,
+        ): Boolean = runCatching {
+            val intent = Intent(context, CameraStreamService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_REQUEST_ID, requestId)
+                .putExtra(EXTRA_SESSION_ID, sessionId)
+                .putExtra(EXTRA_REQUESTER_ID, requesterId)
+                .putExtra(EXTRA_REQUESTER_NAME, requesterName)
+                .putExtra(EXTRA_REQUESTER_ORIGIN_ID, requesterOriginId)
+                .putExtra(EXTRA_SCREEN_SHARE, true)
+                .putExtra(EXTRA_PROJECTION_RESULT_CODE, resultCode)
+                .putExtra(EXTRA_PROJECTION_RESULT_DATA, resultData)
             ContextCompat.startForegroundService(context, intent)
             true
         }.getOrDefault(false)

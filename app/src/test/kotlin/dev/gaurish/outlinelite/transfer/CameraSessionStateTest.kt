@@ -99,7 +99,7 @@ class CameraSessionStateTest {
         assertEquals("Other desktop", back.requesterName)
         // The finished stream's tier, lens, torch, and rotation do not leak
         // into the pending state.
-        assertEquals(CameraTier.HIGH, back.tier)
+        assertEquals(CameraTier.BALANCED, back.tier)
         assertEquals(CameraGeometry.FPS_30, back.fps)
         assertEquals(CameraLens.BACK, back.lens)
         assertFalse(back.torchOn)
@@ -185,5 +185,21 @@ class CameraSessionStateTest {
         CameraSessionState.reset()
         assertEquals(CameraSessionPhase.IDLE, CameraSessionState.session.value.phase)
         assertFalse(CameraSessionState.session.value.torchOn)
+    }
+
+    @Test
+    fun screenShareFlagTracksSessionKind() {
+        val streaming = CameraSession().toStreaming(
+            "Lilac",
+            "lilac-id",
+            CameraTier.BALANCED,
+            30,
+            CameraLens.BACK,
+            90,
+            screenShare = true,
+        )
+        assertTrue(streaming.screenShare)
+        assertFalse(streaming.toIdle().screenShare)
+        assertFalse(streaming.backToPending("Other", "other-id").screenShare)
     }
 }

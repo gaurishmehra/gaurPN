@@ -81,6 +81,8 @@ fun CameraScreen(onBack: () -> Unit, onOpenPreview: () -> Unit) {
 
     val allowCameraRequests by TransferSettingsRepository.observeAllowCameraRequests(context)
         .collectAsStateWithLifecycle(initialValue = false)
+    val allowScreenRequests by TransferSettingsRepository.observeAllowScreenRequests(context)
+        .collectAsStateWithLifecycle(initialValue = false)
     val autoAcceptTrusted by TransferSettingsRepository.observeCameraAutoAcceptTrusted(context)
         .collectAsStateWithLifecycle(initialValue = false)
     val cameraQuality by TransferSettingsRepository.observeCameraQuality(context)
@@ -127,7 +129,7 @@ fun CameraScreen(onBack: () -> Unit, onOpenPreview: () -> Unit) {
         }
     }
 
-    val tier = CameraTier.fromWire(cameraQuality) ?: CameraTier.HIGH
+    val tier = CameraTier.fromWire(cameraQuality) ?: CameraTier.BALANCED
     val lens = CameraLens.fromWire(cameraLens) ?: CameraLens.BACK
     var showQualityDialog by remember { mutableStateOf(false) }
     var showLensDialog by remember { mutableStateOf(false) }
@@ -204,6 +206,21 @@ fun CameraScreen(onBack: () -> Unit, onOpenPreview: () -> Unit) {
                 onClick = { showLensDialog = true },
                 trailing = { Chevron() },
             )
+        }
+
+        SettingsRow(
+            title = "Allow screen sharing",
+            summary = if (allowScreenRequests) {
+                "Trusted devices can ask; every session needs your consent"
+            } else {
+                "Off. Trusted devices cannot ask to share your screen."
+            },
+        ) {
+            GaurSwitch(allowScreenRequests) { enabled ->
+                scope.launch {
+                    TransferSettingsRepository.setAllowScreenRequests(context, enabled)
+                }
+            }
         }
 
         SettingsFootnote(

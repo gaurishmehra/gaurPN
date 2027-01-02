@@ -23,6 +23,7 @@ object TransferSettingsRepository {
     private val ALLOW_SCREENSHOT_REQUESTS = booleanPreferencesKey("allow_screenshot_requests_v1")
     private val ALLOW_REMOTE_OPEN = booleanPreferencesKey("allow_remote_open_v1")
     private val ALLOW_CAMERA_REQUESTS = booleanPreferencesKey("allow_camera_requests_v1")
+    private val ALLOW_SCREEN_REQUESTS = booleanPreferencesKey("allow_screen_requests_v1")
     private val CAMERA_QUALITY = stringPreferencesKey("camera_quality_v1")
     private val CAMERA_LENS = stringPreferencesKey("camera_lens_v1")
     private val CAMERA_AUTO_ACCEPT_TRUSTED = booleanPreferencesKey("camera_auto_accept_trusted_v1")
@@ -106,6 +107,17 @@ object TransferSettingsRepository {
         context.transferPrefsDataStore.edit { prefs -> prefs[ALLOW_CAMERA_REQUESTS] = enabled }
     }
 
+    /** Whether a trusted peer may ask to share this phone's screen. Off by default. */
+    fun observeAllowScreenRequests(context: Context): Flow<Boolean> =
+        context.transferPrefsDataStore.data.map { it[ALLOW_SCREEN_REQUESTS] ?: false }
+
+    suspend fun getAllowScreenRequests(context: Context): Boolean =
+        context.transferPrefsDataStore.data.first()[ALLOW_SCREEN_REQUESTS] ?: false
+
+    suspend fun setAllowScreenRequests(context: Context, enabled: Boolean) {
+        context.transferPrefsDataStore.edit { prefs -> prefs[ALLOW_SCREEN_REQUESTS] = enabled }
+    }
+
     /**
      * Quality tier a new camera session starts at. Stored as the pinned wire
      * word ("high"/"balanced"/"low"); a stored value this build does not know
@@ -179,8 +191,8 @@ object TransferSettingsRepository {
         context.transferPrefsDataStore.edit { prefs -> prefs[CLUSTER_LINK_ENABLED] = enabled }
     }
 
-    /** Wire word for the default camera quality tier. */
-    const val CAMERA_QUALITY_DEFAULT = "high"
+    /** Wire word for the default camera quality tier: 720p favors live latency over pixels. */
+    const val CAMERA_QUALITY_DEFAULT = "balanced"
 
     /** Wire word for the default camera lens. */
     const val CAMERA_LENS_DEFAULT = "back"

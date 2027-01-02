@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -17,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"slices"
@@ -492,7 +494,11 @@ func TestCamPlayerCommandLines(t *testing.T) {
 			name:     "loopback",
 			loopDev:  "/dev/video10",
 			wantName: "ffmpeg",
-			wantArgs: []string{"-f", "hevc", "-i", "-", "-pix_fmt", "yuv420p", "-f", "v4l2", "/dev/video10"},
+			wantArgs: []string{
+				"-analyzeduration", "0", "-probesize", "4096",
+				"-f", "hevc", "-i", "-", "-pix_fmt", "yuv420p",
+				"-flush_packets", "1", "-f", "v4l2", "/dev/video10",
+			},
 		},
 		{
 			name:     "player override with args",
@@ -616,6 +622,67 @@ func TestCamPipeURL(t *testing.T) {
 				t.Fatalf("pipe URL = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCamFrameReaderBoundsReadAhead(t *testing.T) {
+	reader := newCamFrameReader(strings.NewReader(""), nil, "")
+	if got := reader.br.Size(); got != camReaderBufferBytes {
+		t.Fatalf("reader buffer = %d, want %d", got, camReaderBufferBytes)
+	}
+}
+
+func TestCamDialStreamIdleDeadline(t *testing.T) {
+	oldTimeout := camStreamIdleTimeout
+	camStreamIdleTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { camStreamIdleTimeout = oldTimeout })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := Config{RelayAddr: strings.TrimPrefix(srv.URL, "http://")}
+	resp, err := camDialStream(context.Background(), cfg, "test-token", "cafebabe")
+	if err != nil {
+		t.Fatalf("camDialStream: %v", err)
+	}
+	defer resp.Body.Close()
+
+	started := time.Now()
+	_, err = resp.Body.Read(make([]byte, 1))
+	if err == nil {
+		t.Fatal("idle stream read succeeded, want a deadline error")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("idle read took %v, want less than 1s", elapsed)
+	}
+}
+
+func TestCamDialHeaderTimeoutIsRetriable(t *testing.T) {
+	oldTimeout := camDialHeaderTimeout
+	camDialHeaderTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { camDialHeaderTimeout = oldTimeout })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := Config{RelayAddr: strings.TrimPrefix(srv.URL, "http://")}
+	started := time.Now()
+	_, err := camDialStream(context.Background(), cfg, "test-token", "cafebabe")
+	if !errors.Is(err, errCamRendezvousTimeout) {
+		t.Fatalf("header timeout error = %v, want errCamRendezvousTimeout", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("header timeout took %v, want less than 1s", elapsed)
 	}
 }
 
@@ -932,10 +999,20 @@ func TestCamInterruptSendsStopAndExits130(t *testing.T) {
 		// The pipe body stays open: no stream EOF, the child keeps
 		// streaming until the interrupt tears it down.
 
-		control, ok := tryReadSealedInner(phone.conn, peerKey, "cam_control", 10*time.Second)
-		if !ok {
-			phoneDone <- phoneResult{err: errors.New("phone never received a cam_control envelope")}
-			return
+		var control map[string]interface{}
+		for {
+			var ok bool
+			control, ok = tryReadSealedInner(phone.conn, peerKey, "cam_control", 10*time.Second)
+			if !ok {
+				phoneDone <- phoneResult{err: errors.New("phone never received a stop cam_control envelope")}
+				return
+			}
+			parsed, valid := parseCamControl(control)
+			if valid && parsed.action == "stop" {
+				break
+			}
+			// Clock sync is on by default now, so ping/pong and latency
+			// controls can legitimately precede the interrupt's stop.
 		}
 		phoneDone <- phoneResult{control: control}
 		_ = pipeWriter.Close()
@@ -1069,7 +1146,129 @@ func TestRunCamPlayerExitEndsCleanly(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("runCam: %v", runErr)
 	}
+	control, ok := tryReadSealedInner(phone.conn, peerKey, "cam_control", 2*time.Second)
+	if !ok {
+		t.Fatal("player exit did not send a stop control")
+	}
+	ctl, ok := parseCamControl(control)
+	if !ok || ctl.action != "stop" {
+		t.Fatalf("player exit control = %v, want stop", control)
+	}
 	if !strings.Contains(out, "Camera stream ended") {
 		t.Fatalf("stats line missing from output: %q", out)
+	}
+}
+
+func TestScreenProfileDomains(t *testing.T) {
+	peerKey := testPeerKey("screen-profile-token")
+	requestID := "req-0011223344556677"
+	sessionID := deriveLiveSessionID(peerKey, requestID, screenProfile.sessionDomain)
+
+	mac := hmac.New(sha256.New, peerKey)
+	mac.Write([]byte("gaur-screen-session-v1:" + requestID))
+	if want := hex.EncodeToString(mac.Sum(nil)); sessionID != want {
+		t.Fatalf("screen session = %q, want %q", sessionID, want)
+	}
+	if sessionID == deriveCamSessionID(peerKey, requestID) {
+		t.Fatal("screen and camera sessions share an id")
+	}
+
+	frameKey := liveFrameKey(peerKey, sessionID, screenProfile.keyDomain)
+	mac = hmac.New(sha256.New, peerKey)
+	mac.Write([]byte("gaur-screen-v1:" + sessionID))
+	if want := mac.Sum(nil); !bytes.Equal(frameKey, want) {
+		t.Fatalf("screen frame key = %x, want %x", frameKey, want)
+	}
+	if bytes.Equal(frameKey, camFrameKey(peerKey, deriveCamSessionID(peerKey, requestID))) {
+		t.Fatal("screen and camera frame keys match")
+	}
+
+	nonce := bytes.Repeat([]byte{0x42}, camNonceSize)
+	plaintext := []byte{0, 0, 0, 1, 0x40, 0x01}
+	sealed, err := sealLiveFrame(frameKey, nonce, plaintext, sessionID, 0, screenProfile.aadPrefix)
+	if err != nil {
+		t.Fatalf("seal screen frame: %v", err)
+	}
+	opened, err := openLiveFrame(frameKey, nonce, sealed[camFrameHeaderSize+camNonceSize:], sessionID, 0, screenProfile.aadPrefix)
+	if err != nil {
+		t.Fatalf("open screen frame: %v", err)
+	}
+	if !bytes.Equal(opened, plaintext) {
+		t.Fatalf("opened frame = %x, want %x", opened, plaintext)
+	}
+	if _, err := openCamFrame(frameKey, nonce, sealed[camFrameHeaderSize+camNonceSize:], sessionID, 0); err == nil {
+		t.Fatal("screen frame opened with the camera AAD")
+	}
+}
+
+func TestRunScreenStreamsFramesAndStops(t *testing.T) {
+	relay := newFakeRelay(t)
+	tokenPath := writeClusterToken(t, t.TempDir(), relay.Token)
+	_, peerKey := DeriveSubKeys(relay.Token)
+	phone := camTestPhone(t, relay, "phone-1", "Lavander")
+	plaintext := []byte("screen-frame-payload")
+
+	go func() {
+		inner, ok := tryReadSealedInner(phone.conn, peerKey, "request", 10*time.Second)
+		if !ok {
+			t.Error("phone never received the screen request")
+			return
+		}
+		if kind := envelopeString(inner, "kind"); kind != "screen" {
+			t.Errorf("request kind = %q, want screen", kind)
+			return
+		}
+		requestID := envelopeString(inner, "request_id")
+		sessionID := deriveLiveSessionID(peerKey, requestID, screenProfile.sessionDomain)
+		frameKey := liveFrameKey(peerKey, sessionID, screenProfile.keyDomain)
+		nonce, err := RandomBytes(camNonceSize)
+		if err != nil {
+			t.Errorf("nonce: %v", err)
+			return
+		}
+		record, err := sealLiveFrame(frameKey, nonce, plaintext, sessionID, 0, screenProfile.aadPrefix)
+		if err != nil {
+			t.Errorf("seal screen frame: %v", err)
+			return
+		}
+		pipeURL := fmt.Sprintf("http://%s/pipe?transfer_id=%s&role=sender&flush=1", relay.URL, sessionID)
+		req, err := http.NewRequest(http.MethodPost, pipeURL, bytes.NewReader(record))
+		if err != nil {
+			t.Errorf("sender request: %v", err)
+			return
+		}
+		req.Header.Set("X-Gaur-Token", relay.relayToken())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Errorf("sender POST: %v", err)
+			return
+		}
+		_ = resp.Body.Close()
+	}()
+
+	cfg := Config{RelayAddr: relay.URL, TokenFile: tokenPath, DeviceID: "desktop-1", Name: "Laptop"}
+	var runErr error
+	var out string
+	camTestStdin(t, func() {
+		out = captureStdout(func() {
+			runErr = runScreen(cfg, "phone-1", "", "cat")
+		})
+	})
+	if runErr != nil {
+		t.Fatalf("runScreen: %v", runErr)
+	}
+	if !strings.Contains(out, string(plaintext)) {
+		t.Fatalf("player output missing screen frame: %q", out)
+	}
+	if !strings.Contains(out, "screen stream ended") {
+		t.Fatalf("screen stats label missing from output: %q", out)
+	}
+	control, ok := tryReadSealedInner(phone.conn, peerKey, "screen_control", 2*time.Second)
+	if !ok {
+		t.Fatal("screen exit did not send screen_control")
+	}
+	ctl, ok := parseCamControl(control)
+	if !ok || ctl.action != "stop" {
+		t.Fatalf("screen exit control = %v, want stop", control)
 	}
 }

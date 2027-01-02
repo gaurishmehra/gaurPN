@@ -227,6 +227,10 @@ class RequestCodecTest {
         val camera = parse(JSONObject(validRequest().toString()).put("kind", "camera"))
         assertEquals(RequestKind.CAMERA, camera!!.kind)
         assertEquals("camera", RequestKind.CAMERA.wire)
+        val screen = parse(JSONObject(validRequest().toString()).put("kind", "screen"))
+        assertEquals(RequestKind.SCREEN, screen!!.kind)
+        assertEquals("screen", RequestKind.SCREEN.wire)
+        assertNull(RequestCodec.parseUnknownKindRequest(JSONObject(validRequest().toString()).put("kind", "screen")))
 
         // A kind this build does not know still parses strictly to null, but
         // the routing fields are recovered so the requester gets an

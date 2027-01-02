@@ -204,3 +204,60 @@ func TestPipeReceiverFlushParam(t *testing.T) {
 		})
 	}
 }
+
+func TestPipeSenderFlushParamSelectsBufferAtSessionCreation(t *testing.T) {
+	tests := []struct {
+		name  string
+		query string
+		want  int
+	}{
+		{"sender flush selects the live buffer", "&flush=1", lowLatencyPipeBufferSize},
+		{"sender without flush keeps the file buffer", "", pipeBufferSize},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token := []byte("test-secret-token")
+			hub := NewHub(token, mustChunkStore(t, "", 0, 0))
+			t.Cleanup(hub.Close)
+
+			transferID := fmt.Sprintf("tx-pipe-sender-flush-%d", time.Now().UnixNano())
+			ctx, cancel := context.WithCancel(context.Background())
+			req := httptest.NewRequest(
+				http.MethodPost,
+				"/pipe?transfer_id="+transferID+"&role=sender&token=test-secret-token"+tt.query,
+				http.NoBody,
+			).WithContext(ctx)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				hub.handlePipe(httptest.NewRecorder(), req)
+			}()
+
+			var session *PipeSession
+			deadline := time.Now().Add(2 * time.Second)
+			for session == nil && time.Now().Before(deadline) {
+				hub.pipeMu.Lock()
+				session = hub.pipes[transferID]
+				hub.pipeMu.Unlock()
+				if session == nil {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			if session == nil {
+				cancel()
+				t.Fatal("sender did not create a pipe session")
+			}
+			if got := session.pipe.maxSize; got != tt.want {
+				cancel()
+				t.Fatalf("pipe buffer = %d, want %d", got, tt.want)
+			}
+
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("sender handler did not stop after cancellation")
+			}
+		})
+	}
+}

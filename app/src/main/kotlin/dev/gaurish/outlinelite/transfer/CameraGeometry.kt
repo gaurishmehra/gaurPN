@@ -77,6 +77,90 @@ object CameraGeometry {
         if (fps >= FPS_60) tier.bitrate * 2 else tier.bitrate
 
     /**
+     * Bitrate for a new encoder generation. Initial sessions start at the tier
+     * target; tier, fps, and rotation changes retain an already constrained
+     * value instead of bursting back to the target and refilling the link.
+     */
+    fun startupBitrate(target: Int, previous: Int): Int {
+        require(target > 0) { "target bitrate must be positive" }
+        return if (previous > 0) minOf(previous, target) else target
+    }
+
+    /** Clean writes between upward steps: about one second at 30 fps. */
+    const val ADAPTIVE_RECOVERY_FRAMES = 30
+
+    /** Dropped frames between sync requests: about one second at 30 fps. */
+    const val SYNC_REQUEST_FRAME_GAP = 30
+
+    private const val MIN_ADAPTIVE_BITRATE = 250_000
+
+    /**
+     * One gentle downstep. Congestion uses the absolute 250 kbps floor rather
+     * than a tier-relative floor: a target-sized floor can exceed the measured
+     * link forever and prevent the queue from draining. The tier target remains
+     * the ceiling for later recovery, not a lower bound during congestion.
+     */
+    fun adaptiveDownBitrate(current: Int, target: Int): Int {
+        if (current <= 0) return 0
+        val next = maxOf(MIN_ADAPTIVE_BITRATE, (current * 0.8f).toInt())
+        return if (next >= current) current else next
+    }
+
+    /** One upward step, capped at the tier target. */
+    fun adaptiveUpBitrate(current: Int, target: Int): Int {
+        if (current <= 0 || target <= current) return current
+        return minOf(target, (current * 1.25f).toInt())
+    }
+
+    const val LATENCY_SYNC_MS = 400L
+    const val LATENCY_DOWN_MS = 600L
+    const val LATENCY_SEVERE_DOWN_MS = 1_500L
+    const val LATENCY_UP_MS = 250L
+    const val LATENCY_RECOVERY_MS = 6_000L
+
+    /** Requests a clean reference frame before the bitrate downstep threshold. */
+    fun latencyNeedsSync(delayMs: Long): Boolean = delayMs >= LATENCY_SYNC_MS
+
+    /** Hysteretic bitrate decision from synchronized encode-to-arrival delay. */
+    fun latencyBitrateAction(delayMs: Long, current: Int, target: Int): Int {
+        if (current <= 0 || target <= 0) return current
+        return when {
+            delayMs >= LATENCY_SEVERE_DOWN_MS -> {
+                maxOf(MIN_ADAPTIVE_BITRATE, current / 2).coerceAtMost(current)
+            }
+            delayMs >= LATENCY_DOWN_MS -> adaptiveDownBitrate(current, target)
+            delayMs <= LATENCY_UP_MS && current < target -> adaptiveUpBitrate(current, target)
+            else -> current
+        }
+    }
+
+    /**
+     * Requires a sustained low-delay window before recovery. One drained queue
+     * can produce a single low sample while the old bitrate is still unsafe;
+     * stepping up on that sample recreates the congestion cycle.
+     */
+    class LatencyRecovery(private val sustainedMs: Long) {
+        private var lowSinceMs: Long? = null
+
+        fun reset() {
+            lowSinceMs = null
+        }
+
+        fun stepUpAllowed(delayMs: Long, nowMs: Long, current: Int, target: Int): Boolean {
+            if (current <= 0 || target <= current || delayMs > LATENCY_UP_MS) {
+                reset()
+                return false
+            }
+            val since = lowSinceMs
+            if (since == null || nowMs < since) {
+                lowSinceMs = nowMs
+                return false
+            }
+            return nowMs - since >= sustainedMs
+        }
+    }
+
+    /**
      * The AE target range pinned to exactly [fps] on both ends, as the
      * Camera2Interop option carries it: a closed range, never [fps, 60], so
      * the sensor cannot hand back 15 fps in the dark and silently add

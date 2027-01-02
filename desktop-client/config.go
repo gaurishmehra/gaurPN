@@ -26,6 +26,13 @@ type Config struct {
 	AutoOpen        bool
 	OnlyTrusted     bool
 	Notifications   bool
+	// AllowPromptlessScreen is an explicit local opt-in for trusted screen
+	// requests. Its zero value keeps per-session confirmation enabled.
+	AllowPromptlessScreen bool
+	// ClockSync enables session-bound ping/pong latency metrics and backlog
+	// catch-up. It defaults on; an explicit false config or flag preserves the
+	// legacy camera stream for older peers.
+	ClockSync bool
 
 	// AccessKey is the ss:// key the off-tunnel relay link dials through. It
 	// is read from config.json or GAURPN_ACCESS_KEY, never from a flag: a
@@ -144,6 +151,38 @@ func loadSettingsFromConfig() (string, string) {
 		}
 	}
 	return name, relay
+}
+
+// loadAllowPromptlessScreen reads the explicit screen-consent opt-in. Missing
+// or malformed config fails closed to per-session confirmation.
+func loadAllowPromptlessScreen() bool {
+	data, err := os.ReadFile(defaultConfigFile())
+	if err != nil {
+		return false
+	}
+	var conf struct {
+		Allow bool `json:"allow_promptless_screen"`
+	}
+	if err := json.Unmarshal(data, &conf); err != nil {
+		return false
+	}
+	return conf.Allow
+}
+
+// loadClockSyncFromConfig reads the camera timing default. Only an explicit
+// false opts out; missing or malformed config keeps the improved default.
+func loadClockSyncFromConfig() bool {
+	data, err := os.ReadFile(defaultConfigFile())
+	if err != nil {
+		return true
+	}
+	var conf struct {
+		ClockSync *bool `json:"clock_sync"`
+	}
+	if err := json.Unmarshal(data, &conf); err != nil || conf.ClockSync == nil {
+		return true
+	}
+	return *conf.ClockSync
 }
 
 // loadLinkSettings reads the off-tunnel route settings. The access key is kept

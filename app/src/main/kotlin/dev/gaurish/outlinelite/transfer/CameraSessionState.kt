@@ -28,12 +28,13 @@ data class CameraSession(
      * only for the idle default.
      */
     val requesterOriginId: String = "",
-    val tier: CameraTier = CameraTier.HIGH,
+    val tier: CameraTier = CameraTier.BALANCED,
     val fps: Int = CameraGeometry.FPS_30,
     val lens: CameraLens = CameraLens.BACK,
     val torchOn: Boolean = false,
     val rotationDeg: Int = 0,
     val aspect: CameraGeometry.CameraAspect = CameraGeometry.CameraAspect.FILL,
+    val screenShare: Boolean = false,
 ) {
     /**
      * An accept prompt went up. A prompt never coexists with a live stream
@@ -70,11 +71,12 @@ data class CameraSession(
             phase = CameraSessionPhase.REQUEST_PENDING,
             requesterName = requesterName,
             requesterOriginId = requesterOriginId,
-            tier = CameraTier.HIGH,
+            tier = CameraTier.BALANCED,
             fps = CameraGeometry.FPS_30,
             lens = CameraLens.BACK,
             torchOn = false,
             rotationDeg = 0,
+            screenShare = false,
         )
 
     /**
@@ -90,6 +92,7 @@ data class CameraSession(
         fps: Int,
         lens: CameraLens,
         rotationDeg: Int,
+        screenShare: Boolean = false,
     ): CameraSession = copy(
         phase = CameraSessionPhase.STREAMING,
         requesterName = requesterName,
@@ -99,6 +102,7 @@ data class CameraSession(
         lens = lens,
         torchOn = false,
         rotationDeg = rotationDeg,
+        screenShare = screenShare,
     )
 
     /**
@@ -171,9 +175,10 @@ object CameraSessionState {
         fps: Int,
         lens: CameraLens,
         rotationDeg: Int,
+        screenShare: Boolean = false,
     ) {
         _session.update {
-            it.toStreaming(requesterName, requesterOriginId, tier, fps, lens, rotationDeg)
+            it.toStreaming(requesterName, requesterOriginId, tier, fps, lens, rotationDeg, screenShare)
         }
     }
 

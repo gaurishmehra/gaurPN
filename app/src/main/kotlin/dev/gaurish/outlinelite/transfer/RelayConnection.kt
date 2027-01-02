@@ -11,6 +11,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -177,6 +179,9 @@ internal object RelayConnection {
 
     /** True while a socket is open and healthy; the supervisor parks on it. */
     private val linkAlive = MutableStateFlow(false)
+
+    /** Control-link health for live services that must stop when the path dies. */
+    val linkState: StateFlow<Boolean> = linkAlive.asStateFlow()
 
     private val backoff = ReconnectBackoff()
     private var reconnectAttempts = 0
@@ -467,22 +472,25 @@ internal object RelayConnection {
 /**
  * The platform's default socket factory with TCP_NODELAY and bounded socket
  * buffers on every socket it hands out. NODELAY keeps per-frame writes from
- * waiting on Nagle; the 256 KiB buffers are the phone's share of the live
- * latency budget — a default multi-megabyte send buffer silently holds
- * seconds of camera frames when the path is slow, and the viewer watches
- * the past. Bounded here, backpressure reaches the frame queue (and the
- * adaptive bitrate) within a few hundred milliseconds instead. Best-effort
- * per socket: a stack that refuses a buffer size keeps its default rather
- * than failing the connection.
+ * waiting on Nagle. Control and file sockets keep the 256 KiB default;
+ * LiveConnection supplies a smaller live-video value so kernel queues cannot
+ * hold seconds of encoded frames. Best-effort per socket: a stack that
+ * refuses a buffer size keeps its default rather than failing the connection.
  */
-internal class NoDelaySocketFactory : SocketFactory() {
+internal class NoDelaySocketFactory(
+    internal val bufferBytes: Int = DEFAULT_SOCKET_BUFFER_BYTES,
+) : SocketFactory() {
+
+    init {
+        require(bufferBytes > 0) { "socket buffer must be positive" }
+    }
 
     private val delegate: SocketFactory = SocketFactory.getDefault()
 
     private fun Socket.tuned(): Socket = apply {
         tcpNoDelay = true
-        runCatching { sendBufferSize = LIVE_SOCKET_BUFFER_BYTES }
-        runCatching { receiveBufferSize = LIVE_SOCKET_BUFFER_BYTES }
+        runCatching { sendBufferSize = bufferBytes }
+        runCatching { receiveBufferSize = bufferBytes }
     }
 
     override fun createSocket(): Socket = delegate.createSocket().tuned()
@@ -500,6 +508,6 @@ internal class NoDelaySocketFactory : SocketFactory() {
         delegate.createSocket(address, port, localAddress, localPort).tuned()
 
     private companion object {
-        const val LIVE_SOCKET_BUFFER_BYTES = 256 * 1024
+        const val DEFAULT_SOCKET_BUFFER_BYTES = 256 * 1024
     }
 }

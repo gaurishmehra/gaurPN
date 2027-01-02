@@ -18,15 +18,19 @@ import java.util.concurrent.TimeUnit
  * forwarder when the link is direct, and a distinct tunnel flow when it is not.
  * Bulk traffic can no longer head-of-line block live video.
  */
+internal const val LIVE_SOCKET_BUFFER_BYTES = 256 * 1024
+
 internal object LiveConnection {
 
     val client: OkHttpClient = OkHttpClient.Builder()
-        .socketFactory(NoDelaySocketFactory())
+        .socketFactory(NoDelaySocketFactory(LIVE_SOCKET_BUFFER_BYTES))
         .connectTimeout(15, TimeUnit.SECONDS)
-        // A camera pipe is one request that streams for as long as the viewer
-        // watches, so both bounds have to be off.
+        // The response streams for as long as the viewer watches, so its read
+        // timeout stays off. The write backstop exceeds the 120 s accept window
+        // so a slow manual accept is never cut off; RelayConnection.linkState
+        // stops a dead session earlier than this last-resort bound.
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(130, TimeUnit.SECONDS)
         // No ping timer: the relay does the pinging, and an idle client should
         // cost nothing (see RelayConnection).
         .pingInterval(0, TimeUnit.MILLISECONDS)

@@ -26,6 +26,7 @@ internal class RequestSlot {
         val expiresTs: Long,
         val trustId: String,
         val notifId: Int? = null,
+        val kind: RequestKind = RequestKind.CAMERA,
     )
 
     data class AcquireResult(val acquired: Boolean, val displaced: Lease? = null)
@@ -51,6 +52,16 @@ internal class RequestSlot {
             val current = lease.get() ?: return null
             if (current.id != requestId) return null
             if (lease.compareAndSet(current, null)) return current
+        }
+    }
+
+    /** Atomically extends a matching lease, used when consent becomes a live session. */
+    fun updateExpiry(requestId: String, expiresTs: Long): Lease? {
+        while (true) {
+            val current = lease.get() ?: return null
+            if (current.id != requestId) return null
+            val updated = current.copy(expiresTs = expiresTs)
+            if (lease.compareAndSet(current, updated)) return updated
         }
     }
 

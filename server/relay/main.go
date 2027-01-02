@@ -850,11 +850,10 @@ func (h *Hub) handlePipe(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		token = strings.TrimSpace(r.Header.Get("X-Gaur-Token"))
 	}
-	// flush=1 opts a receiver into low-latency streaming: the response
-	// flushes after every write instead of at most once per
-	// pipeFlushInterval. Live camera frames ride that; file receivers omit
-	// the param and keep the throttled cadence, so v1 clients are
-	// unaffected.
+	// flush=1 marks a live-video session on either role. The first dial
+	// selects the small pipe buffer, and a receiver also flushes after every
+	// write instead of at most once per pipeFlushInterval. File transfers
+	// omit the param and keep the large buffer and throttled cadence.
 	lowLatency := strings.TrimSpace(r.URL.Query().Get("flush")) == "1"
 
 	if transferID == "" || (role != "sender" && role != "receiver") || !h.authGate(w, r, token) {

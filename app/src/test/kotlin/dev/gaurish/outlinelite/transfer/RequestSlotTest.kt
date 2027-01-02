@@ -19,7 +19,8 @@ class RequestSlotTest {
         expiresTs: Long = now + 60_000L,
         trustId: String = "lilac-76ee",
         notifId: Int? = 42,
-    ) = RequestSlot.Lease(id, expiresTs, trustId, notifId)
+        kind: RequestKind = RequestKind.CAMERA,
+    ) = RequestSlot.Lease(id, expiresTs, trustId, notifId, kind)
 
     @Test
     fun secondRequestIsBusyWhileTheLeaseIsLive() {
@@ -88,5 +89,19 @@ class RequestSlotTest {
         // Answered: the lease (and the id) comes back exactly once.
         assertEquals(20_123, slot.release(held.id)!!.notifId)
         assertNull(slot.activeLease(now + 1))
+    }
+
+    @Test
+    fun consentUpgradePreservesKindAndOwner() {
+        val slot = RequestSlot()
+        val held = lease(expiresTs = now + 60_000L, kind = RequestKind.SCREEN)
+        assertTrue(slot.acquire(held, now).acquired)
+
+        assertNull(slot.updateExpiry("req-8899aabbccddeeff", RequestSlot.HELD_UNTIL_RELEASED))
+        val upgraded = slot.updateExpiry(held.id, RequestSlot.HELD_UNTIL_RELEASED)
+        assertEquals(RequestKind.SCREEN, upgraded!!.kind)
+        assertEquals(RequestSlot.HELD_UNTIL_RELEASED, upgraded.expiresTs)
+        assertEquals(held.id, upgraded.id)
+        assertEquals(held.trustId, upgraded.trustId)
     }
 }

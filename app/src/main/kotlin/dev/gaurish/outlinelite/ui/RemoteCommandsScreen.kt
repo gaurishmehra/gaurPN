@@ -1,6 +1,8 @@
 package dev.gaurish.outlinelite.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -55,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.gaurish.outlinelite.R
+import dev.gaurish.outlinelite.ScreenViewerActivity
 import dev.gaurish.outlinelite.transfer.ClusterPeer
 import dev.gaurish.outlinelite.transfer.RelayManager
 import dev.gaurish.outlinelite.transfer.RemoteCommand
@@ -84,6 +87,13 @@ fun RemoteCommandsScreen(
     var outcome by remember(peer.id) { mutableStateOf<RemoteCommand.Outcome?>(null) }
     var shotNote by remember(peer.id) { mutableStateOf<String?>(null) }
     var shotBusy by remember(peer.id) { mutableStateOf(false) }
+    var screenNote by remember(peer.id) { mutableStateOf<String?>(null) }
+    var screenBusy by remember(peer.id) { mutableStateOf(false) }
+    val screenLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        screenBusy = false
+    }
 
     BackHandler { onBack() }
 
@@ -173,13 +183,14 @@ fun RemoteCommandsScreen(
                 .padding(padding)
                 .navigationBarsPadding(),
         ) {
-            // One action that has nothing to do with the command list, so it
-            // sits above it rather than inside it. The picture arrives as an
-            // ordinary file offer, which is why there is no viewer here.
-            ScreenshotRow(
-                peerName = peer.name,
+            // These actions sit above the command list because they are
+            // peer-media operations, not allowlisted commands.
+            PeerScreenActionRow(
+                title = "Take a screenshot",
+                description = "Capture ${peer.name}'s screen and send it here.",
                 busy = shotBusy,
                 note = shotNote,
+                actionLabel = "Ask",
                 onClick = {
                     if (!shotBusy) {
                         scope.launch {
@@ -192,6 +203,29 @@ fun RemoteCommandsScreen(
                                 "Asked ${peer.name}. The picture arrives as a file."
                             }
                             shotBusy = false
+                        }
+                    }
+                },
+            )
+            PeerScreenActionRow(
+                title = "Watch live screen",
+                description = "Watch ${peer.name}'s desktop live here.",
+                busy = screenBusy,
+                note = screenNote,
+                actionLabel = "Watch",
+                onClick = {
+                    if (!screenBusy) {
+                        scope.launch {
+                            screenBusy = true
+                            screenNote = null
+                            val request = RelayManager.requestPeerScreen(context, peer)
+                            if (request == null) {
+                                screenNote = "Could not ask. The link is down."
+                                screenBusy = false
+                            } else {
+                                screenNote = "Asked ${peer.name}. Allow the prompt there to start live view."
+                                screenLauncher.launch(ScreenViewerActivity.intent(context, request))
+                            }
                         }
                     }
                 },
@@ -416,10 +450,12 @@ private fun CommandOutcomePanel(
 }
 
 @Composable
-private fun ScreenshotRow(
-    peerName: String,
+private fun PeerScreenActionRow(
+    title: String,
+    description: String,
     busy: Boolean,
     note: String?,
+    actionLabel: String,
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -433,13 +469,13 @@ private fun ScreenshotRow(
     ) {
         Column(Modifier.weight(1f)) {
             Text(
-                "Take a screenshot",
+                title,
                 style = BenchType.Section,
                 color = if (busy) scheme.onSurfaceVariant else scheme.onSurface,
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                note ?: "Capture $peerName's screen and send it here.",
+                note ?: description,
                 style = BenchType.Caption,
                 color = scheme.onSurfaceVariant,
             )
@@ -452,7 +488,7 @@ private fun ScreenshotRow(
                 color = scheme.primary,
             )
         } else {
-            Text("Ask", style = BenchType.Label, color = scheme.primary)
+            Text(actionLabel, style = BenchType.Label, color = scheme.primary)
         }
     }
 }

@@ -34,7 +34,10 @@ enum class CameraAction(val wire: String) {
     TORCH("torch"),
     LENS("lens"),
     TIER("tier"),
-    STOP("stop");
+    STOP("stop"),
+    PING("ping"),
+    PONG("pong"),
+    LATENCY("latency");
 
     companion object {
         fun fromWire(value: String): CameraAction? = entries.firstOrNull { it.wire == value }
@@ -53,6 +56,11 @@ data class CameraControl(
     val on: Boolean?,
     val tier: CameraTier?,
     val ts: Long,
+    val requesterId: String? = null,
+    val echoTs: Long? = null,
+    val receivedTs: Long? = null,
+    val delayMs: Long? = null,
+    val rttMs: Long? = null,
 )
 
 /**
@@ -71,7 +79,9 @@ data class CameraControl(
  *    decimal count of frames sent so far (== received so far), starting 0.
  *    Frame 0 is the HEVC csd (VPS/SPS/PPS Annex-B from MediaCodec
  *    INFO_OUTPUT_FORMAT_CHANGED csd-0); frames 1+ are encoder output.
- *  - control payload: {"request_id","session_id","action","on"?,"tier"?,"ts"}.
+ *  - control payload: {"request_id","session_id","action","on"?,"tier"?,"ts",
+ *    "requester_id"?,"echo_ts"?,"received_ts"?,"delay_ms"?,"rtt_ms"?}.
+ *    Ping/pong clock sync and latency reports are additive and opt-in.
  *
  * The file is JVM-pure on purpose (no android.* classes) so the wire contract
  * stays testable with plain unit tests, like ClusterCrypto and RequestCodec.
@@ -109,15 +119,33 @@ object CameraStream {
      * construction.
      */
     fun sessionId(peerCryptoKey: ByteArray, requestId: String): String =
-        hex(hmac(peerCryptoKey, "$SESSION_DOMAIN:$requestId"))
+        sessionId(peerCryptoKey, requestId, SESSION_DOMAIN)
+
+    /** Session derivation shared by live profiles with separate domains. */
+    fun sessionId(peerCryptoKey: ByteArray, requestId: String, domain: String): String =
+        hex(hmac(peerCryptoKey, "$domain:$requestId"))
 
     /** Per-session frame key K_cam, domain-separated from every other key. */
     fun cameraKey(peerCryptoKey: ByteArray, sessionId: String): ByteArray =
-        hmac(peerCryptoKey, "$KEY_DOMAIN:$sessionId")
+        frameKey(peerCryptoKey, sessionId, KEY_DOMAIN)
+
+    /** Frame-key derivation shared by live profiles with separate domains. */
+    fun frameKey(peerCryptoKey: ByteArray, sessionId: String, domain: String): ByteArray =
+        hmac(peerCryptoKey, "$domain:$sessionId")
 
     /** 64 lowercase hex chars, exactly as [sessionId] emits. */
     fun isSessionId(value: String): Boolean =
         value.length == SESSION_ID_HEX_CHARS && value.all { it in '0'..'9' || it in 'a'..'f' }
+
+    /**
+     * Sender's relay pipe URL. flush=1 belongs on both roles: whichever side
+     * dials first must create the small live-video buffer, not the 2 MiB file
+     * buffer. The session id is validated hex, so it needs no further escaping.
+     */
+    fun senderPipeUrl(host: String, sessionId: String): String {
+        require(isSessionId(sessionId)) { "invalid camera session id" }
+        return "http://$host/pipe?transfer_id=$sessionId&role=sender&flush=1"
+    }
 
     // -------------------------------------------------------------- frame
 
@@ -128,7 +156,11 @@ object CameraStream {
      * without failing authentication.
      */
     fun frameAad(sessionId: String, frameIndex: Long): ByteArray =
-        "$AAD_PREFIX:$sessionId:$frameIndex".toByteArray(Charsets.US_ASCII)
+        frameAad(sessionId, frameIndex, AAD_PREFIX)
+
+    /** AAD derivation shared by live profiles with separate domains. */
+    fun frameAad(sessionId: String, frameIndex: Long, prefix: String): ByteArray =
+        "$prefix:$sessionId:$frameIndex".toByteArray(Charsets.US_ASCII)
 
     /**
      * Seals one frame in the pinned layout. [frameIndex] is the count of
@@ -142,10 +174,20 @@ object CameraStream {
         frameIndex: Long,
         plaintext: ByteArray,
         nonce: ByteArray = Crypto.randomBytes(NONCE_BYTES),
+    ): ByteArray = sealFrame(key, sessionId, frameIndex, plaintext, nonce, AAD_PREFIX)
+
+    /** Frame sealing shared by live profiles with separate AAD domains. */
+    fun sealFrame(
+        key: ByteArray,
+        sessionId: String,
+        frameIndex: Long,
+        plaintext: ByteArray,
+        nonce: ByteArray,
+        aadPrefix: String,
     ): ByteArray {
         require(plaintext.isNotEmpty()) { "camera frame is empty" }
         require(nonce.size == NONCE_BYTES) { "nonce must be $NONCE_BYTES bytes" }
-        val ciphertext = Crypto.encryptGcm(key, nonce, plaintext, frameAad(sessionId, frameIndex))
+        val ciphertext = Crypto.encryptGcm(key, nonce, plaintext, frameAad(sessionId, frameIndex, aadPrefix))
         // ciphertext already carries the 16-byte GCM tag; L = nonce + ciphertext.
         val length = NONCE_BYTES + ciphertext.size
         if (length > MAX_FRAME_BYTES) {
@@ -164,7 +206,17 @@ object CameraStream {
      * receiver drops the frame, never the session (a wrong index means the
      * stream is unrecoverable and is surfaced by the caller).
      */
-    fun openFrame(key: ByteArray, sessionId: String, frameIndex: Long, frame: ByteArray): ByteArray? {
+    fun openFrame(key: ByteArray, sessionId: String, frameIndex: Long, frame: ByteArray): ByteArray? =
+        openFrame(key, sessionId, frameIndex, frame, AAD_PREFIX)
+
+    /** Frame opening shared by live profiles with separate AAD domains. */
+    fun openFrame(
+        key: ByteArray,
+        sessionId: String,
+        frameIndex: Long,
+        frame: ByteArray,
+        aadPrefix: String,
+    ): ByteArray? {
         if (frame.size <= LENGTH_PREFIX_BYTES) return null
         val length = ByteBuffer.wrap(frame, 0, LENGTH_PREFIX_BYTES).int
         if (length < MIN_FRAME_BYTES || length > MAX_FRAME_BYTES) return null
@@ -172,7 +224,7 @@ object CameraStream {
         val nonce = frame.copyOfRange(LENGTH_PREFIX_BYTES, LENGTH_PREFIX_BYTES + NONCE_BYTES)
         val ciphertext = frame.copyOfRange(LENGTH_PREFIX_BYTES + NONCE_BYTES, frame.size)
         return try {
-            Crypto.decryptGcm(key, nonce, ciphertext, frameAad(sessionId, frameIndex))
+            Crypto.decryptGcm(key, nonce, ciphertext, frameAad(sessionId, frameIndex, aadPrefix))
         } catch (e: GeneralSecurityException) {
             null
         } catch (e: IllegalArgumentException) {
@@ -212,9 +264,82 @@ object CameraStream {
         // Same positive-number rule as every other timestamp in the wire:
         // a quoted number is not a JSON number.
         val ts = RequestCodec.positiveLong(json, "ts") ?: return null
+        val requesterId = when (val raw = json.opt("requester_id")) {
+            null, JSONObject.NULL -> null
+            is String -> raw.takeIf { RequestCodec.isDeviceId(it) } ?: return null
+            else -> return null
+        }
+        val echoTs = if (json.has("echo_ts")) {
+            RequestCodec.positiveLong(json, "echo_ts") ?: return null
+        } else {
+            null
+        }
+        val receivedTs = if (json.has("received_ts")) {
+            RequestCodec.positiveLong(json, "received_ts") ?: return null
+        } else {
+            null
+        }
+        val delayMs = if (json.has("delay_ms")) {
+            RequestCodec.positiveLong(json, "delay_ms") ?: return null
+        } else {
+            null
+        }
+        val rttMs = if (json.has("rtt_ms")) {
+            RequestCodec.positiveLong(json, "rtt_ms") ?: return null
+        } else {
+            null
+        }
+        if ((action == CameraAction.PING || action == CameraAction.PONG || action == CameraAction.LATENCY) &&
+            (on != null || tier != null)
+        ) return null
+        if (action == CameraAction.PING && requesterId == null) return null
+        if (action == CameraAction.PONG && (echoTs == null || receivedTs == null)) return null
+        if (action != CameraAction.PONG && (echoTs != null || receivedTs != null)) return null
+        if (action == CameraAction.LATENCY && (delayMs == null || rttMs == null)) return null
+        if (action != CameraAction.LATENCY && (delayMs != null || rttMs != null)) return null
 
-        return CameraControl(requestId, sessionId, action, on, tier, ts)
+        return CameraControl(
+            requestId, sessionId, action, on, tier, ts, requesterId, echoTs, receivedTs, delayMs, rttMs,
+        )
     }
+
+    /** Builds a session-bound clock ping for the desktop requester. */
+    fun buildPing(requestId: String, sessionId: String, requesterId: String, sentMs: Long): JSONObject =
+        JSONObject().apply {
+            put("request_id", requestId)
+            put("session_id", sessionId)
+            put("action", CameraAction.PING.wire)
+            put("ts", sentMs)
+            put("requester_id", requesterId)
+        }
+
+    /** Builds the phone's reply with all four timestamps needed for NTP math. */
+    fun buildPong(
+        requestId: String,
+        sessionId: String,
+        requesterId: String,
+        sentMs: Long,
+        receivedMs: Long,
+        replyMs: Long,
+    ): JSONObject = JSONObject().apply {
+        put("request_id", requestId)
+        put("session_id", sessionId)
+        put("action", CameraAction.PONG.wire)
+        put("ts", replyMs)
+        put("echo_ts", sentMs)
+        put("received_ts", receivedMs)
+        put("requester_id", requesterId)
+    }
+
+    /** Builds the phone's explicit local-Stop notice for the desktop requester. */
+    fun buildStop(requestId: String, sessionId: String, requesterId: String, ts: Long): JSONObject =
+        JSONObject().apply {
+            put("request_id", requestId)
+            put("session_id", sessionId)
+            put("action", CameraAction.STOP.wire)
+            put("ts", ts)
+            put("requester_id", requesterId)
+        }
 
     // ------------------------------------------------------------ helpers
 

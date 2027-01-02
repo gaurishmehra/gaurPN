@@ -355,7 +355,8 @@ them shows up as a link that "drops all the time".
   one OkHttp instance per traffic shape, on purpose: `socketClient` for the
   control WebSocket (unbounded read, 15 s liveness ping, which is where its
   liveness comes from), `LiveConnection` for the camera pipe (unbounded read,
-  one long request), and `RelayConnection.chunkClient` for chunk uploads and
+  130 s write backstop beyond the accept window, one long request), and
+  `RelayConnection.chunkClient` for chunk uploads and
   downloads, which are short calls bounded at 30 s per read and 60 s per call.
   Chunk traffic on either long-lived client would hang forever against a relay
   that accepted the connection and then went quiet, and the retry loop around
@@ -1281,7 +1282,9 @@ Android phone for a live view of its camera and shows it on the desktop. The
 phone answers from a notification; the stream is end-to-end encrypted HEVC and
 the relay sees only the session id and ciphertext. Teardown is event-driven on
 every side: the viewer closes, the receiver GET ends, the relay closes the
-sender's pipe, and the phone stops the camera. No timers anywhere.
+sender's pipe, and the phone stops the camera. Link-state loss and I/O deadlines bound dead paths
+without polling the viewer. The desktop also sends a best-effort sealed stop
+on every exit, including player exit and transport errors.
 
 ### Request and consent
 
@@ -1296,6 +1299,9 @@ sender's pipe, and the phone stops the camera. No timers anywhere.
   (the notification action tap is the Android 14+ user-interaction exemption
   for camera FGS start). **Auto-accept from trusted devices** is a separate
   opt-in.
+- A blank token or rejected foreground-service start releases the request slot
+  before the decline returns, so one failed start cannot leave later camera,
+  fetch, or screenshot requests `busy`.
 - One live session per phone: the single request slot is held from accept
   until the stream service releases it. A second request answers `busy`.
   A per-origin 2 s cooldown applies.
@@ -1314,13 +1320,14 @@ Both sides derive the session deterministically from the request id:
 ### Transport
 
 The stream rides the existing `/pipe` endpoint; nothing new is staged, stored,
-or logged. The phone POSTs a chunked body as `role=sender`
-(`/pipe?transfer_id=<session_id>&role=sender`); the desktop GETs as
-`role=receiver` with `&flush=1`, which opts the response into a flush after
-every write instead of the 100 ms throttle (file receivers are unaffected).
-The receiver re-dials on the relay's 60 s rendezvous timeout until the request
-expires. A stream that moves no bytes for 5 minutes is swept with the other
-idle pipes.
+or logged. The phone POSTs a chunked body as `role=sender` with `&flush=1`
+(`/pipe?transfer_id=<session_id>&role=sender&flush=1`); the desktop GETs as
+`role=receiver&flush=1`. Either dial order therefore creates the 64 KiB live
+buffer instead of the 2 MiB file buffer, and the receiver also flushes after
+every write instead of using the 100 ms throttle (file receivers are
+unaffected). The receiver re-dials on the relay's 60 s rendezvous timeout until
+the request expires. A stream that moves no bytes for 5 minutes is swept with
+the other idle pipes.
 
 ### Frame format
 
@@ -1333,9 +1340,11 @@ idle pipes.
   sent so far (equal to the count received), starting at 0.
 - Frame 0 is the HEVC parameter sets (VPS/SPS/PPS, Annex-B); frames 1+ are
   encoder output buffers (Annex-B). `L` above 8 MiB aborts the stream.
-- The phone keeps at most two frames in flight; a full queue drops the frame
-  and requests a sync frame, so the stream recovers at the next keyframe
-  instead of queuing latency.
+- The phone keeps at most two predictive frames in flight. Congestion drops
+  only while waiting for a sync frame, and that sync frame displaces stale
+  queued frames instead of being dropped, so HEVC reference chains recover
+  instead of smearing. Codec configuration travels separately before the next
+  access unit.
 
 ### Live controls
 
@@ -1345,6 +1354,47 @@ The desktop sends sealed `cam_control` envelopes over its WebSocket:
 restarts, so a brief hitch is expected), or `stop`. The phone applies a
 control only when both ids match the live session. Keys while streaming:
 `t` torch, `f` flip lens, `1/2/3` tier, `q` stop.
+
+Camera clock sync and latency feedback are enabled by default. The request
+carries `"clock_sync": true`. Use `gaur-share -clock-sync=false cam <device>`
+or `"clock_sync": false` in `~/.config/gaur-share/config.json` to opt out;
+without it, Android emits the original frames with no timestamp SEI and the
+desktop keeps the original control ordering. Screen requests never opt in.
+
+- **Ping/pong.** `ping` carries `requester_id` and the desktop send time in
+  `ts`. `pong` carries `requester_id`, `echo_ts` (the ping send time),
+  `received_ts` (phone receive time), and `ts` (phone reply time). The phone
+  answers only for the active camera lease, derived session, and exact
+  ephemeral requester. The desktop checks all of those values plus the echoed
+  ping timestamp before accepting a reply.
+- **Clock calculation.** For desktop send `t0`, phone receive `t1`, phone
+  reply `t2`, and desktop receive `t3`, offset is
+  `((t1-t0)+(t2-t3))/2` and RTT is `(t3-t0)-(t2-t1)`. The desktop waits at
+  most 750 ms after streaming headers arrive. If sync fails, video starts
+  normally but absolute encode/capture metrics and latency reports stay off.
+- **Timestamp SEI.** Version 2 adds monotonic encode time to the version 1
+  capture/encode wall-clock fields. Capture validity is checked in camera
+  uptime, then presentation and encode timestamps are normalized into elapsed
+  realtime so sleep and NTP wall-clock adjustments do not distort deltas.
+  Version 1 remains readable. The SEI is inside the existing encrypted frame;
+  the relay still sees ciphertext only.
+- **Latency report.** `latency` carries `delay_ms` and `rtt_ms`. With sync
+  enabled, a current corrected encode delay of 400 ms or more is reported
+  immediately, bounded to one report every 500 ms; the median of the last 30
+  delays is still reported every 2 s for sustained congestion. Both use a
+  bounded writer goroutine. At 400 ms the phone requests a fresh IDR, at most
+  once per second and independently of bitrate steps. At 600 ms it steps
+  bitrate down 20%, and at 1.5 s it halves bitrate, always respecting the
+  adaptive floor. At 250 ms or below it can step up only after 6 s of
+  sustained low delay. Fresh reports own recovery. If reports stop for 6 s,
+  the original clean-write recovery resumes so a control failure cannot leave
+  bitrate stuck low.
+- **Backlog catch-up.** A synchronized frame at or above 400 ms is not sent to
+  the player. The desktop drops predictive frames only while waiting for a
+  fresh IDR; a stale IDR or CRA does not resume playback, and the latest CSD is
+  replayed before the resuming IDR when required. This avoids both arbitrary
+  reference-frame corruption and displaying an entire queued second of old
+  video. Without clock sync, the original every-frame delivery is unchanged.
 
 ### Phone-side view and controls
 
@@ -1375,13 +1425,20 @@ as `cam_control` and land in the same code path.
   and pins the capture AE range. Fps is phone-local (no wire change).
 - **Adaptive bitrate.** A fixed rate pushed into a link that cannot carry
   it does not degrade the picture, it queues — every buffer along the
-  path fills and the viewer watches seconds-old scenes. The encoder
-  rate follows backpressure: a dropped frame steps it down 40%, a run
-  of clean writes steps it back up toward the tier's ceiling, and the
-  relay's low-latency pipes stage only 64 KiB. That buffer is the
-  stream's latency floor, not a comfort: 256 KiB held 262 ms of video at
-  the 8 Mbps high tier and 600 ms at balanced, while 64 KiB is about two
-  1080p frames and still absorbs jitter.
+  path fills and the viewer watches seconds-old scenes. One congestion
+  episode steps the encoder down 20%, or by half at 1.5 s and above, with an
+  absolute 250 kbps floor. The tier target is the recovery ceiling, not a
+  congestion floor that could exceed the measured link forever. Without latency
+  feedback, thirty clean writes step it back up 25%. With feedback, upward
+  steps require 6 s of sustained low delay, preventing immediate down/up
+  oscillation; the original recovery resumes after 6 s without reports. Tier,
+  fps, and rotation restarts start at the lower of the previous constrained
+  bitrate and the new target instead of bursting back to the tier maximum.
+  Sync requests are spaced one second apart to avoid an IDR storm. The relay's
+  low-latency pipes enforce a strict 64 KiB bound, so backpressure reaches the
+  encoder before seconds of video accumulate. In the final Balanced→High device
+  run, the restart preserved 3.5 Mbps rather than resetting to 8 Mbps, and the
+  phone reported 92–99 ms delay while bitrate recovered to 8 Mbps.
 - **Capture latency:** the encoder is configured for low latency
   (`KEY_LATENCY=1` on Android 11+, `KEY_PRIORITY=0` for realtime
   scheduling), no B-frames, CBR, 1 s keyframes; the capture AE range is
@@ -1392,6 +1449,44 @@ as `cam_control` and land in the same code path.
   with zero analyze/probe budgets, a 64 KiB demuxer window, and no read
   behind so frames render on arrival, and it keeps at most two frames
   between the socket and the player.
+- **Dead-path detection and reconnect:** the desktop bounds each dial at 65 s
+  with a retriable rendezvous error, then arms a 20 s rolling idle deadline only
+  after streaming headers arrive. The phone watches control-link state and
+  keeps a 130 s write backstop beyond the 120 s accept window, so a slow manual
+  accept still works. Transport resets and mid-frame truncation trigger at most
+  three fresh-request retries within five minutes of the first failure, with 1 s
+  transport backoff and 2 s busy backoff. A transport-failed attempt receives
+  its own Stop before the retry so the old phone capture cannot leak its lease.
+  Every retry mints a new request id,
+  expiry, grant, session id and frame key, restarts at CSD/frame zero with a
+  fresh player and clock/latency state, and re-opens a dead WebSocket with one
+  reader. Clean EOF, local or authenticated remote Stop, non-busy declines,
+  expiry, and frame authentication/format errors are never retried. During
+  active playback, a single-shot chain of session-bound control pings distinguishes
+  a static encoder from a dead path: only a matching authenticated pong re-arms
+  the 20 s deadline. The chain is cancelled and joined on teardown, and no
+  encoded picture is reused as a keepalive. Desktop read-ahead is capped at
+  32 KiB before decryption.
+- **Latency metrics:** arrival gaps and player handoff are always available.
+  Absolute encode-to-arrival and capture-to-arrival percentiles require both
+  timestamp SEI and successful ping/pong sync; unsynchronized samples are not
+  printed as absolute latency. The first corrected wall-clock sample is the
+  baseline and later monotonic deltas reject wall-clock steps. Received-frame
+  and emitted-frame encode percentiles are printed separately, so dropped
+  backlog cannot be mistaken for video that reached the player. Emitted arrival
+  gaps and stalls are also printed separately to expose freezes between frames
+  that did reach the player. These values
+  still include player and network effects, so use an on-screen clock for a
+  final glass-to-glass audit. Local OCR clock validation measured Balanced at
+  1104.5 ms from input end (1401.5 ms from timestamp start) and High at 1488.5
+  ms (1770.5 ms), with visually confirmed frames and a roughly 1.44 s
+  phone-ahead clock offset. Those measurements predate the final congestion
+  fix; the synchronized 92–99 ms reports above are a separate phone-side
+  metric, not a replacement for glass-to-glass measurement.
+- **Stop boundary:** a local `q` marks intentional teardown. If the phone closes
+  between records, the desktop discards only the incomplete final record and
+  exits 0. The same truncation without a local stop remains a transport error
+  (exit 4), so network loss is not hidden.
 - **Live video has its own socket.** The camera POST runs on a separate
   OkHttp client from the chunk transport. Sharing one pool multiplexed a
   camera pipe and a multi-gigabyte upload onto a single TCP flow to the
@@ -1402,27 +1497,157 @@ as `cam_control` and land in the same code path.
 
 | Tier | Resolution | FPS | Bitrate | Bits/pixel |
 | --- | --- | --- | --- | --- |
-| `high` (default) | 1920x1080 | 30 | 8 Mbps | 0.129 |
-| `balanced` | 1280x720 | 30 | 3.5 Mbps | 0.127 |
+| `high` | 1920x1080 | 30 | 8 Mbps | 0.129 |
+| `balanced` (default) | 1280x720 | 30 | 3.5 Mbps | 0.127 |
 | `low` | 640x360 | 30 | 500 kbps | 0.072 |
 
 The default tier and lens are phone settings (**Settings → Camera**); the
-desktop can switch the tier live. Expect roughly 85-150 ms glass-to-glass on
-a 30 ms-RTT relay path (measured on the production VPS), scaling with the
-link. Audio, recording, and a phone-side viewer UI are future work.
+desktop can switch the tier live. Balanced is the default to bound encoder,
+decoder, and uplink load; high remains optional for strong links. Latency
+scales with the link and player, so measure it with an on-screen clock rather
+than assuming a fixed glass-to-glass number. Audio and recording are future
+work. Live screen sharing in both directions is specified below.
 
 ### Desktop viewer
 
-- Default: `mpv --no-cache --profile=low-latency --demuxer-lavf-format=hevc
-  --hwdec=auto -` reading HEVC from stdin.
+- Default: `mpv --no-cache --profile=low-latency --untimed
+  --demuxer-lavf-format=hevc --demuxer-lavf-analyzeduration=0
+  --demuxer-lavf-probesize=4096 --demuxer-max-bytes=64KiB
+  --demuxer-max-back-bytes=0 --hwdec=auto -` reading HEVC from stdin.
 - `--player <cmd>` runs your own command with the stream on stdin; a bare
   command name gets `-` appended, an override that already names `-` is used
   verbatim.
 - `--loopback /dev/videoN` writes through
-  `ffmpeg -f hevc -i - -pix_fmt yuv420p -f v4l2 <dev>` for use as a system
-  webcam (requires the `v4l2loopback` module).
+  `ffmpeg -analyzeduration 0 -probesize 4096 -f hevc -i -` with
+  `-flush_packets 1` before the `v4l2` output, for use as a system webcam
+  (requires the `v4l2loopback` module). `AVFMT_FLAG_NOBUFFER` is deliberately
+  not used: on raw HEVC it discards probe packets and parameter sets, starting
+  the decoder mid-GOP. A clean x265 fixture produced 8 reference errors with
+  the old flags and 0 without them. Actual `/dev/video2` loopback output was
+  validated with a paced 1280x720 HEVC fixture: all 60 captured frames were
+  byte-identical to direct decoding, SHA-256
+  `9216f066d09033d741d934e4bcee6e843837008b0d834ce914d8fe8161a57625`.
+  A separate accepted real-camera session wrote 30 visually checked 720x1280
+  YU12 frames to `/dev/video2`, with 27 unique frame hashes.
 - Exit codes mirror `ask`: `0` clean end, `1` declined, `2` usage, `3` expired
   without accept, `4` transport/player failure, `130` interrupted.
+
+### Live screen sharing in both directions
+
+Screen video uses the same sealed request, encrypted `/pipe`, and teardown
+model as camera, but has independent crypto domains and consent. The relay is
+unchanged: it still binds loopback only, sees a session id and ciphertext, and
+stores no screen content.
+
+#### Phone screen -> desktop
+
+`gaur-share screen [--loopback /dev/videoN] [--player <cmd>] <device>` asks a
+trusted phone for its screen. The phone requires **Settings → Camera → Allow
+screen sharing**, explicit trust, a valid request grant, and the system
+MediaProjection consent for that session. The request notification and in-app
+card use **Review** to open that system dialog directly, with **Decline** still
+available; there is no second app-level Accept. Capture starts only after
+`createVirtualDisplay` succeeds, in a `mediaProjection` foreground service.
+The image uses FIT rather than crop. The phone does not re-offer encoded
+pictures on a timer: repeating an access unit would duplicate its HEVC POC and
+corrupt the reference chain. Natural encoder output carries pictures, while
+authenticated non-picture ping/pong controls keep a static session alive; only
+a matching pong re-arms the desktop's rolling idle deadline.
+
+The desktop uses the same player, quality controls, rendezvous retries, and
+best-effort stop as `cam`. Torch and lens keys are disabled for screen.
+
+#### Desktop screen -> phone
+
+On Android, the desktop peer's **Desktop** page has **Watch live screen** beside
+**Take a screenshot**. It sends a sealed `request` with inner `kind` `"screen"`,
+a 120 s expiry, and the normal v3.2 grant. The desktop daemon requires the
+phone's stable id in its explicit trust list and, by default, shows a one-shot
+Zenity Allow/Decline question. Trust, expiry, and the grant are checked again
+after consent. One registry serializes pending and active captures; a stop
+received before its request is remembered briefly so goroutine ordering cannot
+leave a prompt behind.
+
+The explicit local setting `"allow_promptless_screen": true` (or
+`-allow-promptless-screen`) skips only that Zenity question for trusted
+requests. It defaults to `false`, is not inferred from cluster membership, and
+still revalidates trust, expiry, and the grant before capture. Start and stop
+notifications remain enabled. This is a per-machine security opt-in, not a
+protocol change and not a way to bypass Android consent.
+
+After Allow (or the explicit promptless opt-in), the desktop runs `grim -t ppm -` at 5 fps into ffmpeg/libx265
+(`ultrafast`, `zerolatency`, 720p, one IDR per second). Scaling preserves the
+source aspect ratio and pads to 1280x720. An Annex-B reader keeps fragmented
+start codes intact and groups parameter sets and access units before sealing;
+frame 0 is VPS/SPS/PPS CSD and later frames are decoder-ready access units.
+The desktop POSTs as `role=sender&flush=1`.
+
+The phone activity GETs `role=receiver&flush=1` on the dedicated live client,
+re-dialing the relay's 60 s rendezvous response until the request expires. It
+authenticates every sequential record before decoding, configures MediaCodec
+with frame 0 as HEVC `csd-0`, and renders into a landscape TextureView with
+aspect-preserving letterboxing and presentation-interval pacing. Rendered
+frames are spaced by one frame interval; only display of output over one
+second late is skipped, after decode, so references remain valid. The viewer
+is marked `FLAG_SECURE`: it stays visible locally but is excluded from an
+outgoing phone MediaProjection capture, preventing a mirrored capture loop and
+keeping remote desktop content out of the reverse stream. A temporary surface
+loss no longer finishes the activity: pre-stream loss retries the same pending
+request, while mid-stream loss cancels the old call, decoder, and peer request
+and issues a fresh request when the next surface arrives. The resume target is
+preserved, busy retries are capped at three single-shot timers, and a new
+encoded stream is never spliced into the old decoder. Fresh results and retry
+timers carry a generation gate so superseded work cannot replace a newer
+session. Policy reduction and actions share a dispatch lock, fresh results
+recheck their generation after acquiring it, and declines carry a request id.
+Codec calls and release are serialized, receiver and surface
+generations reject stale work, and receiver-finally cleanup is owner-scoped so
+an old coroutine cannot release a replacement decoder. `ScreenViewerActivityLifecycleTest`
+removes and re-adds the real TextureView three times during live decoding and
+verifies a fresh request id and decoder owner each time, then verifies final
+release. The two on-device tests passed together in 8.506 s with zero abandoned
+buffers and zero HEVC reference errors. MediaTek slot warnings also occur during
+an ordinary Stop control, so they are not treated as proof of a surface race.
+Explicit Stop/onDestroy is terminal. Closing the viewer cancels the GET and sends a
+best-effort stop; a decline or link loss also terminates the activity instead
+of leaving a decoder or pipe claimant behind.
+
+#### Direct-start platform limits
+
+Android 14+ requires fresh user consent for every MediaProjection capture
+session, defined as one `createVirtualDisplay()` call. A normal third-party app
+cannot direct-start a new session with a settings flag, cached token, or
+AccessibilityService. Accessibility screenshots are rate-limited still images,
+not a continuous video source, and accessibility policy does not permit using
+that API to bypass privacy controls. The Review flow therefore removes only
+the redundant app approval; the system dialog remains intentional.
+
+Hyprland does not require the portal for this client's direct `grim` capture
+path. Promptless mode is available only through the explicit desktop opt-in
+above; the repository default remains per-session confirmation.
+
+#### Screen session keys and controls
+
+Both directions derive independent values from the request id:
+
+- `session_id = hex(HMAC-SHA256(K_peer, "gaur-screen-session-v1:" + request_id))`.
+- `K_screen = HMAC-SHA256(K_peer, "gaur-screen-v1:" + session_id)`.
+- Frame AAD is `screen:v1:<session_id>:<frame_index>`, with the same
+  `[4-byte BE L][12-byte nonce][ciphertext + 16-byte GCM tag]` record and 8 MiB
+  cap as camera. Camera AAD cannot open a screen record.
+
+Controls use sealed `screen_control` envelopes with
+`{"request_id","session_id","action","on"?,"tier"?,"ts"}`. The phone accepts
+them only for its screen-kind lease and derived session. The desktop-source
+handler honors `stop` and session-bound `ping`/`pong`, matched against its
+active request and session; it has no torch/lens and one fixed capture profile.
+
+The two directions use independent request ids, session keys, pipes, and
+playback/capture state, so simultaneous duplex sharing is supported. Android's
+single inbound capture slot and the desktop's single capture registry still
+prevent a second capture in the same direction. Independent device Stop checks
+confirmed that stopping B left A running, and stopping A left a restarted B
+running; A also completed 14,109 frames over 964.6 s before its own Stop.
 
 ### Screenshots in both directions
 

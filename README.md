@@ -78,6 +78,8 @@ Your devices should talk to each other through a server you pay for. gaurPN keep
 - **Pull transfers**: browse a trusted device's home directory (desktop) or media collections (phone; grant All files access for full shared storage) and fetch what you pick. Browsing is trusted-only and rate-limited, grants expire in five minutes, and every accepted fetch posts a notification on the target.
 - **Peer status**: battery and charging state ride inside encrypted presence updates, so you know a device can survive a transfer before you send one.
 - **Camera streaming**: `gaur-share cam <phone>` shows a trusted phone's camera live on the desktop (or feeds it to a v4l2 loopback as a system webcam). Hardware HEVC end to end, upright rotation baked on the phone, three quality tiers switchable mid-stream, torch and lens controls, and a phone-side preview screen with its own controls, an eye indicator on the devices card, and in-app accept for requests.
+- **Camera reliability**: failed starts release the single request slot, either dial order gets the strictly bounded 64 KiB live buffer, sync frames recover predictive video after congestion, and link-state or rolling I/O deadlines bound dead paths. Transport resets and mid-frame truncation get bounded fresh-request reconnects with new session keys and a fresh decoder; clean EOF and explicit Stops are never retried. Camera sessions now default to encrypted capture timestamps, ping/pong clock sync, immediate congestion reports, delay-driven bitrate feedback, and IDR-bounded backlog catch-up with separate received/emitted latency metrics. `-clock-sync=false` or `"clock_sync": false` in `~/.config/gaur-share/config.json` restores the original wire format and controls for older peers; screen sessions are unaffected. The v4l2 loopback player keeps probe packets and parameter sets instead of using `nobuffer`. Physical `/dev/video2` output was validated with 60 captured frames byte-identical to direct decoding. Local Stop also discards a final partial record cleanly without hiding network truncation. Active streams exchange session-bound, non-picture ping/pong keepalives; only a matching authenticated pong re-arms the idle deadline, so a static encoder is not mistaken for a dead transport and no encoded access unit is resent. Encoder restarts preserve an already constrained bitrate instead of resetting to the tier maximum, and congestion recovery uses an absolute 250 kbps floor with the tier target as its ceiling. In the final Balanced→High device run, the restart preserved 3.5 Mbps and reported 92–99 ms delay while recovering to 8 Mbps.
+- **Live screen sharing, both directions**: `gaur-share screen <phone>` watches the phone after its MediaProjection consent. On Android, a desktop peer's **Watch live screen** action asks that desktop for its screen; **Review** opens the system consent directly, without a second app Accept. The desktop asks for confirmation by default, or can use the explicit `allow_promptless_screen` opt-in for trusted requests. The phone decodes encrypted HEVC in a landscape, aspect-preserving TextureView with paced playback; its secure window is excluded from reverse capture to prevent mirror loops. Temporary surface loss resumes with the same pending request before streaming, or a fresh request/session after streaming starts, with bounded busy retries and generation-gated stale results. Codec operations and release are serialized, and receiver/surface generations prevent stale events or old cleanup from touching a replacement decoder. Policy actions are serialized, fresh results recheck their generation under the dispatch lock, and declines are request-id checked. Stop tears down the pipe and capture. Each direction has independent session keys and uses the same loopback relay — no new listener or plaintext hop.
 - **Transfer history**: local-only list of sent and received files and text, with open, retry, resend, and cancel.
 
 ### Clipboard sync
@@ -211,6 +213,20 @@ Return to the repository root and run Gradle:
 ./gradlew :app:testDebugUnitTest
 ```
 
+The real surface-lifecycle probe can be built with
+`./gradlew :app:assembleDebugAndroidTest`. On a connected, unlocked device running
+the desktop daemon, install `app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`
+and run:
+
+```bash
+adb shell am instrument -w -r \
+  -e class dev.gaurish.outlinelite.ScreenViewerActivityLifecycleTest \
+  dev.gaurish.outlinelite.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+It uses the desktop-authorized B path, not MediaProjection, and checks three real
+TextureView recreations plus normal Stop.
+
 ### 3. Build the In-Tunnel Server Relay (`gaur-relay`)
 
 On your server or local machine:
@@ -328,7 +344,8 @@ Create `~/.config/gaur-share/config.json`:
 ```json
 {
   "device_name": "My-Laptop",
-  "relay": "198.51.100.1:9876"
+  "relay": "198.51.100.1:9876",
+  "allow_promptless_screen": false
 }
 ```
 Place your cluster token in `~/.config/gaur-share/cluster.key` or export `GAURPN_CLUSTER_TOKEN="your-secret-token"`.
@@ -339,6 +356,14 @@ Shadowsocks stream — the same cipher and server, one socket instead of the
 whole device. `"relay_link": "auto"` (the default) prefers the tunnel when it
 answers and falls back to the key otherwise, so a running daemon *is* sharing:
 there is no second switch to find.
+
+Screen capture asks for confirmation per session by default. Setting
+`"allow_promptless_screen": true` (or passing `-allow-promptless-screen`) is an
+explicit local opt-in that lets **explicitly trusted** desktop requests start
+through the direct capture path without Zenity; trust and request grants are
+still verified, and start/stop notifications remain enabled. Leave it `false`
+on shared or untrusted machines. This flag does not and cannot bypass
+Android's mandatory MediaProjection consent.
 
 Start the background receiver daemon:
 ```bash
@@ -417,6 +442,12 @@ gaur-share screenshot "Pixel 8"
 # Watch a trusted phone's camera live in an mpv window
 gaur-share cam "Lilly"
 
+# Optional: legacy camera stream without timestamps or latency feedback
+gaur-share -clock-sync=false cam "Lilly"
+
+# Watch a trusted phone's screen after its MediaProjection consent
+gaur-share screen "Lilly"
+
 # Feed the camera into a v4l2 loopback device (system webcam)
 gaur-share cam --loopback /dev/video0 "Lilly"
 
@@ -434,8 +465,8 @@ gaur-share commands --check
 1. In gaurPN, edit your active server profile to set your **Cluster Token** and relay address (`198.51.100.1:9876`).
 2. When connected to the VPN, the **Cluster Devices** card displays online peers.
 3. Tap any peer to pick a file and send it. Incoming files stream straight into your device's `Downloads` folder.
-   The terminal icon on a desktop's row opens **Desktop**: ask it for a screenshot of its screen, or run one of the scripts it allows. The desktop owns the command list, the phone never sends a shell command, and both the output and the picture come back as ordinary transfers.
-4. **Settings → Camera** enables camera requests from trusted devices, picks the default quality tier (1080p/720p/360p) and lens, and offers auto-accept for trusted devices. The camera permission is requested with the toggle.
+   The terminal icon on a desktop's row opens **Desktop**: ask it for a screenshot, watch its live screen after approving the desktop prompt, or run one of the scripts it allows. The desktop owns the command list, the phone never sends a shell command, and command output and screenshots come back as ordinary transfers. Live video uses its own encrypted pipe and stops when the viewer closes.
+4. **Settings → Camera** enables camera requests from trusted devices, picks the default quality tier (1080p/720p/360p) and lens, and offers auto-accept for trusted devices. **Allow screen sharing** separately permits phone-screen requests. Their notification and in-app card use **Review** to open the system MediaProjection consent directly, with Decline still available; there is no second app-level Accept. The camera permission is requested with the camera toggle.
 
 ### 4. Clipboard Sync
 

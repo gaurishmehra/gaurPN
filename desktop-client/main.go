@@ -44,6 +44,8 @@ func main() {
 	noOpen := false
 	flag.BoolVar(&noOpen, "no-open", false, "Disable opening received files automatically")
 	flag.BoolVar(&cfg.OnlyTrusted, "only-trusted", loadOnlyTrustedFromConfig(), "Reject offers from devices not in the trust list")
+	flag.BoolVar(&cfg.AllowPromptlessScreen, "allow-promptless-screen", loadAllowPromptlessScreen(), "Allow trusted screen requests without a per-session prompt (explicit opt-in)")
+	flag.BoolVar(&cfg.ClockSync, "clock-sync", loadClockSyncFromConfig(), "Enable session-bound camera clock sync, latency metrics and backlog catch-up (false keeps the legacy stream)")
 	flag.BoolVar(&cfg.Notifications, "notifications", true, "Display notifications mirrored from other devices")
 	defaultAccessKey, defaultRelayLink := loadLinkSettings()
 	cfg.AccessKey = defaultAccessKey
@@ -76,6 +78,7 @@ func main() {
 		fmt.Println("  gaur-share notify --all <title> [body]      Send a notification to every online device")
 		fmt.Println("  gaur-share ask <device> <reason...>         Ask a device to approve an action")
 		fmt.Println("  gaur-share cam [--loopback /dev/videoN] [--player <cmd>] <device>  Stream a device's camera")
+		fmt.Println("  gaur-share screen [--loopback /dev/videoN] [--player <cmd>] <device>  Stream a device's screen")
 		fmt.Println("  gaur-share open <device> <url|file|pkg>     Open a URL, file, or app on a device")
 		fmt.Println("  gaur-share media <device> <command> [v]     Control a device's playback (play/pause/next/volume)")
 		fmt.Println("  gaur-share commands [--check]               List the commands this desktop will run for peers")
@@ -370,6 +373,21 @@ func main() {
 			os.Exit(2)
 		}
 		if err := runCam(cfg, rest[0], *camLoopback, *camPlayerFlag); err != nil {
+			camExit(err)
+		}
+	case "screen":
+		screenFlags := flag.NewFlagSet("screen", flag.ExitOnError)
+		screenLoopback := screenFlags.String("loopback", "", "Write the stream to a v4l2 loopback device (e.g. /dev/video10) instead of a player window")
+		screenPlayerFlag := screenFlags.String("player", "", "Custom player command; receives the HEVC stream on stdin")
+		if err := screenFlags.Parse(args[1:]); err != nil {
+			log.Fatalf("[FATAL] %v", err)
+		}
+		rest := screenFlags.Args()
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, "Usage: gaur-share screen [--loopback /dev/videoN] [--player <cmd>] <device>")
+			os.Exit(2)
+		}
+		if err := runScreen(cfg, rest[0], *screenLoopback, *screenPlayerFlag); err != nil {
 			camExit(err)
 		}
 	case "open":

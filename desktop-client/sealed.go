@@ -401,7 +401,9 @@ func handleIncomingSealed(
 	mpris *MprisManager,
 	localMedia *LocalMediaWatcher,
 	envelope map[string]interface{},
+	captureRegistries ...*screenCaptureRegistry,
 ) {
+	captures := screenRegistry(captureRegistries)
 	// The seal key is shared by the whole cluster per kind, so without this
 	// check a malicious relay could redirect an envelope addressed to another
 	// device here, where it would decrypt and be processed all the same.
@@ -434,9 +436,9 @@ func handleIncomingSealed(
 	// they must be dispatched before the generic sender gate. Their own trust,
 	// replay, and rate-limit checks live in the handlers. The legacy "request"
 	// kind has no sender_id either: its inner kind selects the handler (the
-	// screenshot mirror is served), and anything unrecognized is answered
-	// with an immediate "unsupported" decline so an old client fails fast
-	// instead of waiting out its request timeout.
+	// screenshot mirror and live-screen source are served), and anything
+	// unrecognized is answered with an immediate "unsupported" decline so an
+	// old client fails fast instead of waiting out its request timeout.
 	switch kind {
 	case "browse":
 		go handleIncomingBrowse(cfg, peerCryptoKey, client, inner)
@@ -457,16 +459,25 @@ func handleIncomingSealed(
 		return
 	case "request":
 		// The legacy envelope kind carries request-shaped payloads whose
-		// inner kind selects the handler. The screenshot mirror rides it
-		// with inner kind "screenshot" — the same shape as the camera
-		// request — and is served by its own trust-gated handler; every
-		// other legacy request kind is declined "unsupported" so an old
-		// client fails fast instead of waiting out its request timeout.
-		if envelopeString(inner, "kind") == "screenshot" {
+		// inner kind selects the handler. Screenshot and screen requests
+		// are served by their own trust-gated handlers; every other legacy
+		// request kind is declined "unsupported" so an old client fails
+		// fast instead of waiting out its request timeout.
+		switch envelopeString(inner, "kind") {
+		case "screenshot":
 			go handleIncomingScreenshot(cfg, peerCryptoKey, client, inner)
+			return
+		case "screen":
+			go handleIncomingScreen(cfg, peerCryptoKey, client, inner, captures)
 			return
 		}
 		handleLegacyRequest(peerCryptoKey, client, inner)
+		return
+	case "screen_control":
+		// Live-screen controls carry request/session ids rather than a
+		// sender_id. The active capture registry is their trust and replay
+		// boundary, so dispatch them before the generic sender gate.
+		go handleIncomingScreenControl(cfg, peerCryptoKey, inner, captures)
 		return
 	}
 	senderID := envelopeString(inner, "sender_id")
@@ -540,11 +551,11 @@ func handleIncomingSealed(
 	}
 }
 
-// handleLegacyRequest answers the removed picker/screenshot request kind.
-// Desktop targets have no picker and no screen capture, so every request is
-// declined "unsupported" immediately. One line is enough: the requester's
-// grant-verified loop turns the decline into a fast CLI failure instead of a
-// five-minute wait.
+// handleLegacyRequest answers request kinds this desktop does not serve.
+// Supported screenshot and live-screen kinds are dispatched before this
+// fallback, so every remaining request is declined "unsupported" immediately.
+// The requester's grant-verified loop turns that into a fast CLI failure
+// instead of a five-minute wait.
 func handleLegacyRequest(peerCryptoKey []byte, client *wsClient, inner map[string]interface{}) {
 	requestID := envelopeString(inner, "request_id")
 	requesterID := envelopeString(inner, "requester_id")

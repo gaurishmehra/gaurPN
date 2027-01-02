@@ -47,26 +47,35 @@ func (p *bufferedPipe) LastActivity() time.Time {
 func (p *bufferedPipe) Write(b []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for p.size >= p.maxSize && !p.closed {
-		p.cond.Wait()
-	}
-	if p.closed {
-		if p.err != nil {
-			return 0, p.err
+	written := 0
+	for {
+		for p.size >= p.maxSize && !p.closed {
+			p.cond.Wait()
 		}
-		return 0, io.ErrClosedPipe
+		if p.closed {
+			if p.err != nil {
+				return written, p.err
+			}
+			return written, io.ErrClosedPipe
+		}
+		if written == len(b) {
+			return written, nil
+		}
+		n := len(b) - written
+		if available := p.maxSize - p.size; n > available {
+			n = available
+		}
+		// Copy because callers such as io.CopyBuffer reuse their buffer.
+		// Large writes fill only the available space, then wait for the
+		// reader instead of overshooting the configured bound.
+		chunk := make([]byte, n)
+		copy(chunk, b[written:written+n])
+		p.chunks = append(p.chunks, chunk)
+		p.size += n
+		written += n
+		p.touch()
+		p.cond.Broadcast()
 	}
-	if len(b) == 0 {
-		return 0, nil
-	}
-	// Copy because callers such as io.CopyBuffer reuse their buffer.
-	chunk := make([]byte, len(b))
-	copy(chunk, b)
-	p.chunks = append(p.chunks, chunk)
-	p.size += len(chunk)
-	p.touch()
-	p.cond.Broadcast()
-	return len(b), nil
 }
 
 func (p *bufferedPipe) Read(b []byte) (int, error) {

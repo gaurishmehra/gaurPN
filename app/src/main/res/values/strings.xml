@@ -83,4 +83,11 @@
     <string name="camera_stream_body">%1$s is viewing your camera</string>
     <string name="camera_stream_offline">The cluster tunnel is offline</string>
     <string name="camera_permission_needed">Camera requests need camera access</string>
+
+    <!-- Screen sharing: system-consent entry point and ongoing notification. -->
+    <string name="screen_prompt_title">Screen share requested</string>
+    <string name="screen_prompt_body">%1$s wants to view your screen. Tap to review</string>
+    <string name="screen_prompt_public">Unlock to review</string>
+    <string name="screen_stream_title">Screen sharing</string>
+    <string name="screen_stream_body">%1$s is viewing your screen</string>
 </resources>

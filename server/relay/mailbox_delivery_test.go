@@ -56,14 +56,21 @@ func TestQueuedEnvelopeArrivesWhenTheTargetJoins(t *testing.T) {
 		break
 	}
 
-	// Drain removes an entry only after its write succeeded, so a delivered
-	// entry must be gone. Otherwise every reconnect would replay the same
-	// offer.
-	mailbox.mu.Lock()
-	remaining := len(mailbox.entries[target])
-	mailbox.mu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("mailbox still holds %d entries after delivery, want 0", remaining)
+	// The client can read the frame after the socket write but before the
+	// server executes the post-write removal. Wait for that removal instead
+	// of weakening Drain's at-least-once ordering by removing before write.
+	deadline := time.Now().Add(time.Second)
+	for {
+		mailbox.mu.Lock()
+		remaining := len(mailbox.entries[target])
+		mailbox.mu.Unlock()
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mailbox still holds %d entries after delivery, want 0", remaining)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

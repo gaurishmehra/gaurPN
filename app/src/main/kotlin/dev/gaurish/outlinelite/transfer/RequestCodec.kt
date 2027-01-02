@@ -7,7 +7,8 @@ import org.json.JSONObject
 enum class RequestKind(val wire: String) {
     FILES("files"),
     SCREENSHOT("screenshot"),
-    CAMERA("camera");
+    CAMERA("camera"),
+    SCREEN("screen");
 
     companion object {
         fun fromWire(value: String): RequestKind? = entries.firstOrNull { it.wire == value }
@@ -53,6 +54,7 @@ internal data class RequestEnvelope(
     val expiresTs: Long,
     val grant: String,
     val ts: Long,
+    val clockSync: Boolean = false,
 ) {
     /**
      * The id the trust gate checks. A desktop CLI asks under an ephemeral
@@ -261,6 +263,11 @@ internal object RequestCodec {
         if (!isGrant(grant)) return null
 
         val ts = positiveLong(json, "ts") ?: return null
+        val clockSync = when (val raw = json.opt("clock_sync")) {
+            null, JSONObject.NULL -> false
+            is Boolean -> raw
+            else -> return null
+        }
 
         return RequestEnvelope(
             requestId = requestId,
@@ -272,6 +279,7 @@ internal object RequestCodec {
             expiresTs = expiresTs,
             grant = grant,
             ts = ts,
+            clockSync = clockSync,
         )
     }
 
@@ -315,6 +323,7 @@ internal object RequestCodec {
         expiresTs: Long,
         grant: String,
         ts: Long,
+        clockSync: Boolean = false,
     ): JSONObject = JSONObject().apply {
         put("request_id", requestId)
         put("requester_id", requesterId)
@@ -325,6 +334,7 @@ internal object RequestCodec {
         put("expires_ts", expiresTs)
         put("grant", grant)
         put("ts", ts)
+        if (clockSync) put("clock_sync", true)
     }
 
     // ------------------------------------------------------------- browse

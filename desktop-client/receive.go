@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -269,18 +270,36 @@ type pipeIdleBody struct {
 	timer       *time.Timer
 	idleTimeout time.Duration
 	cancel      context.CancelFunc
+	mu          sync.Mutex
+	closed      bool
+}
+
+// reset re-arms the deadline for video bytes or an authenticated live pong.
+func (b *pipeIdleBody) reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.closed {
+		b.timer.Reset(b.idleTimeout)
+	}
 }
 
 func (b *pipeIdleBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
-		b.timer.Reset(b.idleTimeout)
+		b.reset()
 	}
 	return n, err
 }
 
 func (b *pipeIdleBody) Close() error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
 	b.timer.Stop()
+	b.mu.Unlock()
 	b.cancel()
 	return b.ReadCloser.Close()
 }

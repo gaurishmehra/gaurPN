@@ -66,6 +66,48 @@ func TestBufferedPipeBackpressureAndClose(t *testing.T) {
 	}
 }
 
+func TestBufferedPipeLargeWriteHonorsBound(t *testing.T) {
+	p := newBufferedPipe(1024)
+	payload := bytes.Repeat([]byte("x"), 8192)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Write(payload)
+		if err == nil {
+			err = p.Close()
+		}
+		done <- err
+	}()
+
+	// Give the writer time to fill the pipe. A write larger than the bound
+	// must wait for the reader rather than appending the whole payload.
+	time.Sleep(50 * time.Millisecond)
+	p.mu.Lock()
+	size := p.size
+	p.mu.Unlock()
+	if size > 1024 {
+		_ = p.Close()
+		<-done
+		t.Fatalf("Buffer size = %d, want at most 1024", size)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Write finished without a reader: %v", err)
+	default:
+	}
+
+	got, err := io.ReadAll(p)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("Payload mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+}
+
 func TestBufferedPipeCloseWithError(t *testing.T) {
 	p := newBufferedPipe(1024)
 	_ = p.CloseWithError(io.ErrUnexpectedEOF)

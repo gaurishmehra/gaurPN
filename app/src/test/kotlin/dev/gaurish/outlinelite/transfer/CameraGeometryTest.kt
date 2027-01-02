@@ -113,6 +113,15 @@ class CameraGeometryTest {
     }
 
     @Test
+    fun startupBitratePreservesCongestionConstraintAcrossEncoderGenerations() {
+        assertEquals(8_000_000, CameraGeometry.startupBitrate(8_000_000, 0))
+        assertEquals(875_000, CameraGeometry.startupBitrate(8_000_000, 875_000))
+        assertEquals(500_000, CameraGeometry.startupBitrate(500_000, 8_000_000))
+        assertEquals(3_500_000, CameraGeometry.startupBitrate(3_500_000, 3_500_000))
+        assertEquals(8_000_000, CameraGeometry.startupBitrate(8_000_000, -1))
+    }
+
+    @Test
     fun captureFpsRangeIsClosedAtTheSessionFps() {
         // A closed range, never [fps, 60]: the AE must not be able to run
         // the sensor slower than the session says.
@@ -199,5 +208,25 @@ class CameraGeometryTest {
         assertEquals(1f, t.posScaleY)
         assertEquals(1f, t.uvScaleX)
         assertEquals(1f, t.uvScaleY)
+    }
+
+    @Test
+    fun adaptiveDownstepIsGentleAndUsesAbsoluteFloor() {
+        assertEquals(6_400_000, CameraGeometry.adaptiveDownBitrate(8_000_000, 8_000_000))
+        assertEquals(2_800_000, CameraGeometry.adaptiveDownBitrate(3_500_000, 3_500_000))
+        assertEquals(400_000, CameraGeometry.adaptiveDownBitrate(500_000, 500_000))
+        assertEquals(1_600_000, CameraGeometry.adaptiveDownBitrate(2_000_000, 8_000_000))
+        assertEquals(800_000, CameraGeometry.adaptiveDownBitrate(1_000_000, 8_000_000))
+        assertEquals(700_000, CameraGeometry.adaptiveDownBitrate(875_000, 3_500_000))
+        assertEquals(250_000, CameraGeometry.adaptiveDownBitrate(250_000, 500_000))
+    }
+
+    @Test
+    fun adaptiveUpstepIsCappedAndRecoveryIsOneSecond() {
+        assertEquals(750_000, CameraGeometry.adaptiveUpBitrate(600_000, 8_000_000))
+        assertEquals(8_000_000, CameraGeometry.adaptiveUpBitrate(7_000_000, 8_000_000))
+        assertEquals(8_000_000, CameraGeometry.adaptiveUpBitrate(8_000_000, 8_000_000))
+        assertEquals(30, CameraGeometry.ADAPTIVE_RECOVERY_FRAMES)
+        assertEquals(30, CameraGeometry.SYNC_REQUEST_FRAME_GAP)
     }
 }

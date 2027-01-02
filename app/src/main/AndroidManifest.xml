@@ -39,6 +39,7 @@
          viewing it. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <!-- Query launchable apps for per-app split tunneling -->
     <queries>
@@ -189,7 +190,7 @@
         <service
             android:name=".transfer.CameraStreamService"
             android:exported="false"
-            android:foregroundServiceType="camera" />
+            android:foregroundServiceType="camera|mediaProjection" />
 
         <receiver
             android:name=".transfer.RemoteMediaActionReceiver"
@@ -207,5 +208,19 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps the end-to-end encrypted cluster link alive while the VPN is off" />
         </service>
+
+        <!-- Desktop video is 16:9. One orientation also prevents rotation
+             from recreating the activity while its relay pipe is claimed. -->
+        <activity
+            android:name=".ScreenViewerActivity"
+            android:exported="false"
+            android:screenOrientation="landscape"
+            android:theme="@style/AppTheme" />
+
+        <activity
+            android:name=".ScreenConsentActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     </application>
 </manifest>

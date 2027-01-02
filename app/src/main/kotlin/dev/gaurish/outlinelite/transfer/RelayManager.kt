@@ -86,6 +86,7 @@ data class PendingCameraRequest(
     val requesterName: String,
     /** The stable device id of the asking origin; keys the peer-row eye indicator. */
     val requesterOriginId: String,
+    val kind: RequestKind,
 )
 
 /**
@@ -123,6 +124,9 @@ object RelayManager {
      * the target instead of leaving the phone waiting.
      */
     private const val COMMAND_TIMEOUT_MS = 15_000L
+
+    /** Live screen requests use the same two-minute accept window as camera. */
+    private const val SCREEN_REQUEST_TTL_MS = 120_000L
 
     private val URL_REGEX = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE)
 
@@ -280,6 +284,16 @@ object RelayManager {
      */
     private val outstandingRequests = OutstandingRequests()
 
+    /** Screen requests whose viewer may still be waiting or streaming. */
+    private val pendingScreenRequests = ConcurrentHashMap<String, Long>()
+
+    /** Replay lets a viewer opened just after a decline still see it. */
+    private val _screenDeclines = MutableSharedFlow<DeclineEnvelope>(
+        replay = 8,
+        extraBufferCapacity = 8,
+    )
+    internal val screenDeclines: SharedFlow<DeclineEnvelope> = _screenDeclines.asSharedFlow()
+
     /** Per-requester throttle for automatic screenshot replies. */
     private val screenshotRateLimiter = ScreenshotRateLimiter()
 
@@ -335,6 +349,9 @@ object RelayManager {
     private var allowCameraRequests = false
 
     @Volatile
+    private var allowScreenRequests = false
+
+    @Volatile
     private var cameraAutoAcceptTrusted = false
 
     /** Battery receiver registered while the relay socket is open. */
@@ -385,6 +402,10 @@ object RelayManager {
                 "Camera-request setting",
                 TransferSettingsRepository.observeAllowCameraRequests(appCtx),
             ) { allowCameraRequests = it }
+            observeSetting(
+                "Screen-request setting",
+                TransferSettingsRepository.observeAllowScreenRequests(appCtx),
+            ) { allowScreenRequests = it }
             observeSetting(
                 "Camera auto-accept setting",
                 TransferSettingsRepository.observeCameraAutoAcceptTrusted(appCtx),
@@ -1530,6 +1551,10 @@ object RelayManager {
                 handleCameraControl(context, inner)
                 return
             }
+            "screen_control" -> {
+                handleScreenControl(context, inner)
+                return
+            }
         }
 
         val senderId = inner.optString("sender_id")
@@ -1837,7 +1862,7 @@ object RelayManager {
                 context, request.requesterId, request.requestId, DeclineReason.UNSUPPORTED,
             )
             RequestKind.SCREENSHOT -> handleScreenshotRequest(context, request)
-            RequestKind.CAMERA -> handleCameraRequest(context, peerCryptoKey, request)
+            RequestKind.CAMERA, RequestKind.SCREEN -> handleCameraRequest(context, peerCryptoKey, request)
         }
     }
 
@@ -1933,7 +1958,12 @@ object RelayManager {
             sendDecline(context, request.requesterId, request.requestId, DeclineReason.NOT_ALLOWED)
             return
         }
-        if (!allowCameraRequests) {
+        val allowed = when (request.kind) {
+            RequestKind.CAMERA -> allowCameraRequests
+            RequestKind.SCREEN -> allowScreenRequests
+            else -> false
+        }
+        if (!allowed) {
             sendDecline(context, request.requesterId, request.requestId, DeclineReason.NOT_ALLOWED)
             return
         }
@@ -1969,12 +1999,27 @@ object RelayManager {
         // spam prompts.
         cameraRateLimiter.record(request.trustId, now)
 
+        // Screen consent can take minutes. Hold a kind-bound pending lease now
+        // so another request cannot take the phone while the system dialog is up.
+        if (request.kind == RequestKind.SCREEN && !tryAcquireSlot(
+                context = context,
+                requestId = request.requestId,
+                expiresTs = request.expiresTs,
+                trustId = request.trustId,
+                notifId = null,
+                kind = RequestKind.SCREEN,
+            )
+        ) {
+            sendDecline(context, request.requesterId, request.requestId, DeclineReason.BUSY)
+            return
+        }
+
         // Auto-accept: trusted + the toggle + the camera permission. The
         // foreground-service start restriction on Android 14+ makes the
         // accept tap the reliable path; auto-accept still works whenever the
         // system allows the start, and the service tears down cleanly when
         // it does not.
-        if (cameraAutoAcceptTrusted && hasCameraPermission(context)) {
+        if (request.kind == RequestKind.CAMERA && cameraAutoAcceptTrusted && hasCameraPermission(context)) {
             startCameraSession(context, request)
             return
         }
@@ -1986,6 +2031,9 @@ object RelayManager {
             synchronized(pendingCameraPrompts) { pendingCameraPrompts.remove(request.requestId) }
             NotificationIds.release(notifId)
             publishPendingCameraRequest()
+            if (request.kind == RequestKind.SCREEN) {
+                releaseRequest(context, request.requestId)
+            }
             sendDecline(
                 context, request.requesterId, request.requestId, DeclineReason.NOT_ALLOWED,
             )
@@ -2001,11 +2049,51 @@ object RelayManager {
                 pendingCameraPrompts.remove(request.requestId)
             }
             if (expired != null) {
+                if (expired.request.kind == RequestKind.SCREEN) {
+                    releaseRequest(context, expired.request.requestId)
+                }
                 CameraRequestNotifications.cancelPrompt(context, expired.notifId)
                 NotificationIds.release(expired.notifId)
                 publishPendingCameraRequest()
             }
         }
+    }
+
+    /** Opens Android's system screen-consent dialog without a second app Accept. */
+    internal fun openPendingScreenConsent(context: Context, requestId: String? = null): Boolean {
+        val id = requestId ?: _pendingCameraRequest.value?.requestId ?: return false
+        val prompt = synchronized(pendingCameraPrompts) { pendingCameraPrompts[id] } ?: return false
+        if (prompt.request.kind != RequestKind.SCREEN) return false
+        return runCatching {
+            android.app.PendingIntent.getActivity(
+                context.applicationContext,
+                prompt.notifId,
+                dev.gaurish.outlinelite.ScreenConsentActivity.intent(
+                    context.applicationContext,
+                    prompt.request,
+                    prompt.notifId,
+                ),
+                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+            ).send()
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Marks the system consent activity as the owner of a pending screen
+     * request. The lease remains held until the system result starts or
+     * declines the session; the prompt card/notification is only an entry point.
+     */
+    internal fun beginScreenConsent(context: Context, request: RequestEnvelope): Boolean {
+        val prompt = synchronized(pendingCameraPrompts) { pendingCameraPrompts.remove(request.requestId) }
+        if (prompt != null) {
+            CameraRequestNotifications.cancelPrompt(context, prompt.notifId)
+            publishPendingCameraRequest()
+        }
+        val lease = requestSlot.activeLease() ?: return false
+        return lease.id == request.requestId &&
+            lease.kind == RequestKind.SCREEN &&
+            lease.trustId == request.trustId
     }
 
     /**
@@ -2035,23 +2123,33 @@ object RelayManager {
     internal fun resolveCameraRequest(context: Context, requestId: String, accepted: Boolean) {
         val prompt = synchronized(pendingCameraPrompts) { pendingCameraPrompts.remove(requestId) }
             ?: return
-        CameraRequestNotifications.cancelPrompt(context, prompt.notifId)
-        NotificationIds.release(prompt.notifId)
-        publishPendingCameraRequest()
         val request = prompt.request
+        CameraRequestNotifications.cancelPrompt(context, prompt.notifId)
+        if (request.kind != RequestKind.SCREEN) {
+            NotificationIds.release(prompt.notifId)
+        }
+        publishPendingCameraRequest()
         val appCtx = context.applicationContext
 
         scope.launch {
             if (!accepted) {
+                if (request.kind == RequestKind.SCREEN) {
+                    releaseRequest(appCtx, request.requestId)
+                    NotificationIds.release(prompt.notifId)
+                }
                 // The decline path is the existing sealed request_declined.
                 sendDecline(appCtx, request.requesterId, request.requestId, DeclineReason.DECLINED)
                 return@launch
             }
             if (RequestCodec.isExpired(request.expiresTs)) {
+                if (request.kind == RequestKind.SCREEN) {
+                    releaseRequest(appCtx, request.requestId)
+                    NotificationIds.release(prompt.notifId)
+                }
                 sendDecline(appCtx, request.requesterId, request.requestId, DeclineReason.EXPIRED)
                 return@launch
             }
-            if (!hasCameraPermission(appCtx)) {
+            if (request.kind == RequestKind.CAMERA && !hasCameraPermission(appCtx)) {
                 // The permission was revoked after the toggle went on; a
                 // camera foreground service could never start.
                 sendDecline(
@@ -2060,6 +2158,10 @@ object RelayManager {
                 return@launch
             }
             if (!RelayConnection.isConnected) {
+                if (request.kind == RequestKind.SCREEN) {
+                    releaseRequest(appCtx, request.requestId)
+                    NotificationIds.release(prompt.notifId)
+                }
                 showOneShotNotification(
                     appCtx,
                     key = "camera-offline-${request.requestId}",
@@ -2069,7 +2171,18 @@ object RelayManager {
                 )
                 return@launch
             }
-            startCameraSession(appCtx, request)
+            when (request.kind) {
+                RequestKind.CAMERA -> startCameraSession(appCtx, request)
+                RequestKind.SCREEN -> android.app.PendingIntent.getActivity(
+                    appCtx,
+                    prompt.notifId,
+                    dev.gaurish.outlinelite.ScreenConsentActivity.intent(appCtx, request, prompt.notifId),
+                    android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+                ).send()
+                else -> sendDecline(
+                    appCtx, request.requesterId, request.requestId, DeclineReason.UNSUPPORTED,
+                )
+            }
         }
     }
 
@@ -2080,8 +2193,61 @@ object RelayManager {
      * stream to the foreground service. The service releases the slot when
      * the stream ends — Stop, `cam_control` stop, or the pipe socket closing.
      */
-    private suspend fun startCameraSession(context: Context, request: RequestEnvelope) {
-        if (!tryAcquireSlot(
+    private suspend fun startCameraSession(context: Context, request: RequestEnvelope): Boolean =
+        startLiveSession(context, request, RequestKind.CAMERA)
+
+    /** Starts a screen session only after the system MediaProjection consent returns. */
+    internal suspend fun startScreenSession(
+        context: Context,
+        request: RequestEnvelope,
+        resultCode: Int,
+        resultData: android.content.Intent,
+        notifId: Int,
+    ): Boolean {
+        return try {
+            startLiveSession(context, request, RequestKind.SCREEN, resultCode, resultData)
+        } finally {
+            NotificationIds.release(notifId)
+            publishPendingCameraRequest()
+        }
+    }
+
+    /** Declines a screen request when the user rejects the system consent dialog. */
+    internal suspend fun declineScreenRequest(
+        context: Context,
+        request: RequestEnvelope,
+        reason: DeclineReason,
+        notifId: Int,
+    ) {
+        releaseRequest(context, request.requestId)
+        NotificationIds.release(notifId)
+        sendDecline(context, request.requesterId, request.requestId, reason)
+        publishPendingCameraRequest()
+    }
+
+    private suspend fun startLiveSession(
+        context: Context,
+        request: RequestEnvelope,
+        kind: RequestKind,
+        resultCode: Int = 0,
+        resultData: android.content.Intent? = null,
+    ): Boolean {
+        if (RequestCodec.isExpired(request.expiresTs)) {
+            sendDecline(context, request.requesterId, request.requestId, DeclineReason.EXPIRED)
+            return false
+        }
+        if (kind == RequestKind.SCREEN) {
+            val lease = requestSlot.activeLease()
+            if (lease == null) {
+                releaseRequest(context, request.requestId)
+                sendDecline(context, request.requesterId, request.requestId, DeclineReason.EXPIRED)
+                return false
+            }
+            if (lease.id != request.requestId || lease.kind != kind || lease.trustId != request.trustId) {
+                sendDecline(context, request.requesterId, request.requestId, DeclineReason.NOT_ALLOWED)
+                return false
+            }
+        } else if (!tryAcquireSlot(
                 context = context,
                 requestId = request.requestId,
                 // Held until the service releases it: the stream can outlive
@@ -2089,10 +2255,11 @@ object RelayManager {
                 expiresTs = RequestSlot.HELD_UNTIL_RELEASED,
                 trustId = request.trustId,
                 notifId = null,
+                kind = kind,
             )
         ) {
             sendDecline(context, request.requesterId, request.requestId, DeclineReason.BUSY)
-            return
+            return false
         }
         try {
             val token = KeyRepository.getClusterToken(context)
@@ -2100,33 +2267,78 @@ object RelayManager {
                 sendDecline(
                     context, request.requesterId, request.requestId, DeclineReason.NOT_ALLOWED,
                 )
-                return
+                releaseRequest(context, request.requestId)
+                return false
             }
             val (_, peerCryptoKey) = Crypto.deriveSubKeys(token)
-            // Identical derivation on the desktop; doubles as the pipe's
-            // transfer id.
-            val sessionId = CameraStream.sessionId(peerCryptoKey, request.requestId)
-            val started = CameraStreamService.start(
-                context = context,
-                requestId = request.requestId,
-                sessionId = sessionId,
-                requesterId = request.requesterId,
-                requesterName = request.requesterName,
-                requesterOriginId = request.trustId,
-            )
+            if (kind == RequestKind.SCREEN) {
+                // The consent intent carries no authority of its own. Revalidate
+                // every policy and the grant before promoting the pending lease.
+                if (!isTrustedBrowser(context, request.trustId) ||
+                    !allowScreenRequests ||
+                    !RelayConnection.isConnected ||
+                    !ClusterCrypto.verifyRequestGrant(
+                        peerCryptoKey,
+                        request.requestId,
+                        request.requesterId,
+                        request.targetId,
+                        request.expiresTs,
+                        request.grant,
+                    )
+                ) {
+                    sendDecline(context, request.requesterId, request.requestId, DeclineReason.NOT_ALLOWED)
+                    releaseRequest(context, request.requestId)
+                    return false
+                }
+                if (requestSlot.updateExpiry(request.requestId, RequestSlot.HELD_UNTIL_RELEASED) == null) {
+                    sendDecline(context, request.requesterId, request.requestId, DeclineReason.BUSY)
+                    releaseRequest(context, request.requestId)
+                    return false
+                }
+            }
+            val sessionId = when (kind) {
+                RequestKind.CAMERA -> CameraStream.sessionId(peerCryptoKey, request.requestId)
+                RequestKind.SCREEN -> ScreenStream.sessionId(peerCryptoKey, request.requestId)
+                else -> throw IllegalArgumentException("unsupported live kind $kind")
+            }
+            val started = when (kind) {
+                RequestKind.CAMERA -> CameraStreamService.start(
+                    context = context,
+                    requestId = request.requestId,
+                    sessionId = sessionId,
+                    requesterId = request.requesterId,
+                    requesterName = request.requesterName,
+                    requesterOriginId = request.trustId,
+                    clockSync = request.clockSync,
+                )
+                RequestKind.SCREEN -> CameraStreamService.startScreen(
+                    context = context,
+                    requestId = request.requestId,
+                    sessionId = sessionId,
+                    requesterId = request.requesterId,
+                    requesterName = request.requesterName,
+                    requesterOriginId = request.trustId,
+                    resultCode = resultCode,
+                    resultData = requireNotNull(resultData) { "screen consent data missing" },
+                )
+                else -> false
+            }
             if (!started) {
                 sendDecline(
                     context, request.requesterId, request.requestId, DeclineReason.UNSUPPORTED,
                 )
-                return
+                releaseRequest(context, request.requestId)
+                return false
             }
+            return true
         } catch (c: CancellationException) {
             releaseRequest(context, request.requestId)
             throw c
         } catch (t: Throwable) {
-            Log.w(TAG, "Camera session for ${request.requestId} could not start: ${t.javaClass.simpleName}")
+            Log.w(TAG, "Live session ${kind.wire} for ${request.requestId} could not start: ${t.javaClass.simpleName}")
             releaseRequest(context, request.requestId)
             sendDecline(context, request.requesterId, request.requestId, DeclineReason.UNSUPPORTED)
+            return false
         }
     }
 
@@ -2139,6 +2351,27 @@ object RelayManager {
         releaseRequest(context, requestId)
     }
 
+    /** Releases a locally stopped session and tells its requester, best effort. */
+    internal fun onLocalCameraSessionEnded(
+        context: Context,
+        requestId: String,
+        requesterId: String,
+        sessionId: String,
+        controlKind: String,
+    ) {
+        releaseRequest(context, requestId)
+        if (requesterId.isBlank() || (controlKind != "cam_control" && controlKind != "screen_control")) return
+        scope.launch {
+            val inner = CameraStream.buildStop(
+                requestId = requestId,
+                sessionId = sessionId,
+                requesterId = requesterId,
+                ts = System.currentTimeMillis(),
+            )
+            sendSealed(context, requesterId, controlKind, inner)
+        }
+    }
+
     /**
      * Sealed `cam_control`: a control for a live camera session. The payload
      * is parsed strictly, then applied only when the request id is the live
@@ -2148,13 +2381,63 @@ object RelayManager {
     private suspend fun handleCameraControl(context: Context, inner: JSONObject) {
         val control = CameraStream.parseControl(inner) ?: return
         val lease = requestSlot.activeLease() ?: return
-        if (lease.id != control.requestId) return
+        if (lease.id != control.requestId || lease.kind != RequestKind.CAMERA) return
         val token = runCatching { KeyRepository.getClusterToken(context) }.getOrDefault("")
         if (token.isBlank()) return
         val (_, peerCryptoKey) = Crypto.deriveSubKeys(token)
         // The session id is deterministic, so re-deriving it for the live
         // request and comparing is exactly the pinned live-session match.
         if (CameraStream.sessionId(peerCryptoKey, control.requestId) != control.sessionId) return
+        when (control.action) {
+            CameraAction.PING -> {
+                val target = control.requesterId ?: return
+                if (target != CameraStreamService.currentRequesterId) return
+                val receivedMs = System.currentTimeMillis()
+                val reply = CameraStream.buildPong(
+                    requestId = control.requestId,
+                    sessionId = control.sessionId,
+                    requesterId = target,
+                    sentMs = control.ts,
+                    receivedMs = receivedMs,
+                    replyMs = System.currentTimeMillis(),
+                )
+                sendSealed(context, target, "cam_control", reply)
+                return
+            }
+            CameraAction.PONG -> return
+            else -> Unit
+        }
+        CameraStreamService.dispatchControl(control)
+    }
+
+    /** Screen controls use the same shape but must match a screen-kind lease. */
+    private suspend fun handleScreenControl(context: Context, inner: JSONObject) {
+        val control = CameraStream.parseControl(inner) ?: return
+        val lease = requestSlot.activeLease() ?: return
+        if (lease.id != control.requestId || lease.kind != RequestKind.SCREEN) return
+        val token = runCatching { KeyRepository.getClusterToken(context) }.getOrDefault("")
+        if (token.isBlank()) return
+        val (_, peerCryptoKey) = Crypto.deriveSubKeys(token)
+        if (ScreenStream.sessionId(peerCryptoKey, control.requestId) != control.sessionId) return
+        when (control.action) {
+            CameraAction.PING -> {
+                val target = control.requesterId ?: return
+                if (target != CameraStreamService.currentRequesterId) return
+                val receivedMs = System.currentTimeMillis()
+                val reply = CameraStream.buildPong(
+                    requestId = control.requestId,
+                    sessionId = control.sessionId,
+                    requesterId = target,
+                    sentMs = control.ts,
+                    receivedMs = receivedMs,
+                    replyMs = System.currentTimeMillis(),
+                )
+                sendSealed(context, target, "screen_control", reply)
+                return
+            }
+            CameraAction.PONG -> return
+            else -> Unit
+        }
         CameraStreamService.dispatchControl(control)
     }
 
@@ -2177,6 +2460,7 @@ object RelayManager {
                     requestId = prompt.request.requestId,
                     requesterName = requesterLabel(prompt.request.requesterName, prompt.request.trustId),
                     requesterOriginId = prompt.request.trustId,
+                    kind = prompt.request.kind,
                 )
             }
         }
@@ -2196,6 +2480,9 @@ object RelayManager {
             stale
         }
         expired.forEach {
+            if (it.request.kind == RequestKind.SCREEN) {
+                releaseRequest(context, it.request.requestId)
+            }
             CameraRequestNotifications.cancelPrompt(context, it.notifId)
             NotificationIds.release(it.notifId)
         }
@@ -2208,7 +2495,15 @@ object RelayManager {
         // cluster member can produce one. The outstanding-request map is the
         // only gate: a decline for a request this phone never sent (including
         // a reflected request aimed at a victim) finds nothing and is dropped.
-        if (!outstandingRequests.take(decline.requestId)) return
+        if (!outstandingRequests.take(decline.requestId)) {
+            pendingScreenRequests.remove(decline.requestId)
+            return
+        }
+        if (pendingScreenRequests.remove(decline.requestId) != null) {
+            _screenDeclines.tryEmit(decline)
+            RequestNotifications.showScreenDeclined(context, decline.requestId, decline.reason)
+            return
+        }
         // An open BrowseScreen shows the reason in place; the notification is
         // the fallback when no screen is listening.
         _browseDeclines.tryEmit(decline)
@@ -2240,6 +2535,7 @@ object RelayManager {
         expiresTs: Long,
         trustId: String,
         notifId: Int?,
+        kind: RequestKind = RequestKind.CAMERA,
     ): Boolean {
         val result = requestSlot.acquire(
             RequestSlot.Lease(
@@ -2247,6 +2543,7 @@ object RelayManager {
                 expiresTs = expiresTs,
                 trustId = trustId,
                 notifId = notifId,
+                kind = kind,
             ),
         )
         if (!result.acquired) return false
@@ -2615,6 +2912,81 @@ object RelayManager {
             ts = now,
         )
         return if (sendSealed(context, target.id, "request", inner)) requestId else null
+    }
+
+    // ---------------------------------------------------- peer live screen
+
+    /**
+     * Asks a trusted desktop to share its live screen. The returned handle is
+     * safe to put in an intent: it contains ids and expiry, never the cluster
+     * token or frame key. The viewer derives those from KeyRepository itself.
+     */
+    internal suspend fun requestPeerScreen(
+        context: Context,
+        target: ClusterPeer,
+    ): ScreenShareRequest? {
+        if (!RelayConnection.isConnected) return null
+        val token = KeyRepository.getClusterToken(context)
+        if (token.isBlank()) return null
+        val (_, peerCryptoKey) = Crypto.deriveSubKeys(token)
+        val now = System.currentTimeMillis()
+        val requestId = ClusterCrypto.newRequestId()
+        val expiresTs = now + SCREEN_REQUEST_TTL_MS
+        val grant = ClusterCrypto.computeRequestGrant(
+            peerCryptoKey, requestId, deviceId, target.id, expiresTs,
+        )
+        val inner = RequestCodec.buildRequest(
+            requestId = requestId,
+            requesterId = deviceId,
+            originId = deviceId,
+            requesterName = KeyRepository.getDeviceName(context),
+            targetId = target.id,
+            kind = RequestKind.SCREEN,
+            expiresTs = expiresTs,
+            grant = grant,
+            ts = now,
+        )
+        val expired = pendingScreenRequests.entries.iterator()
+        while (expired.hasNext()) {
+            if (now >= expired.next().value) expired.remove()
+        }
+        if (pendingScreenRequests.size >= OutstandingRequests.DEFAULT_CAPACITY) {
+            pendingScreenRequests.keys.firstOrNull()?.let { pendingScreenRequests.remove(it) }
+        }
+        pendingScreenRequests[requestId] = expiresTs
+        outstandingRequests.add(requestId, expiresTs, now)
+        if (!sendSealed(context, target.id, "request", inner)) {
+            clearPeerScreen(requestId)
+            return null
+        }
+        return ScreenShareRequest(
+            requestId = requestId,
+            sessionId = ScreenStream.sessionId(peerCryptoKey, requestId),
+            targetId = target.id,
+            targetName = target.name,
+            expiresTs = expiresTs,
+        )
+    }
+
+    /** Drops local request state without sending anything to the peer. */
+    internal fun clearPeerScreen(requestId: String) {
+        pendingScreenRequests.remove(requestId)
+        outstandingRequests.remove(requestId)
+    }
+
+    /** Stops a pending prompt or an active desktop capture, best effort. */
+    internal fun cancelPeerScreen(context: Context, request: ScreenShareRequest) {
+        clearPeerScreen(request.requestId)
+        val appCtx = context.applicationContext
+        scope.launch {
+            val inner = JSONObject().apply {
+                put("request_id", request.requestId)
+                put("session_id", request.sessionId)
+                put("action", "stop")
+                put("ts", System.currentTimeMillis())
+            }
+            sendSealed(appCtx, request.targetId, "screen_control", inner)
+        }
     }
 
     // ------------------------------------------------------- remote commands

@@ -63,6 +63,7 @@ import dev.gaurish.outlinelite.transfer.CameraSessionPhase
 import dev.gaurish.outlinelite.transfer.CameraSessionState
 import dev.gaurish.outlinelite.transfer.CameraStreamService
 import dev.gaurish.outlinelite.transfer.RelayManager
+import dev.gaurish.outlinelite.transfer.RequestKind
 
 /** Pinned labels for the quality segmented control; the wire words never appear in the UI. */
 private val tierLabels = listOf("High", "Balanced", "Low")
@@ -81,7 +82,7 @@ fun CameraPreviewScreen(onBack: () -> Unit) {
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        topBar = { CameraPreviewTopBar(onBack = onBack) },
+        topBar = { CameraPreviewTopBar(onBack = onBack, screenShare = session.screenShare) },
     ) { padding ->
         AnimatedContent(
             // Keyed on the phase but carrying the whole session, so a phase
@@ -124,7 +125,7 @@ fun CameraPreviewScreen(onBack: () -> Unit) {
 }
 
 @Composable
-private fun CameraPreviewTopBar(onBack: () -> Unit) {
+private fun CameraPreviewTopBar(onBack: () -> Unit, screenShare: Boolean) {
     val scheme = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
@@ -143,7 +144,7 @@ private fun CameraPreviewTopBar(onBack: () -> Unit) {
             }
             Column {
                 Text(
-                    "Camera preview",
+                    if (screenShare) "Screen preview" else "Camera preview",
                     style = BenchType.Title,
                     color = scheme.onBackground,
                 )
@@ -172,6 +173,7 @@ private fun PendingCard() {
     val haptics = rememberHaptics()
     val pending by RelayManager.pendingCameraRequest.collectAsStateWithLifecycle()
     val name = pending?.requesterName ?: "A trusted device"
+    val screenRequest = pending?.kind == RequestKind.SCREEN
 
     Column(
         modifier = Modifier
@@ -203,7 +205,11 @@ private fun PendingCard() {
                         color = scheme.onSurface,
                     )
                     Text(
-                        "wants to view your camera",
+                        if (pending?.kind == RequestKind.SCREEN) {
+                            "wants to view your screen"
+                        } else {
+                            "wants to view your camera"
+                        },
                         style = BenchType.Body,
                         color = scheme.onSurfaceVariant,
                     )
@@ -227,7 +233,11 @@ private fun PendingCard() {
                     Button(
                         onClick = {
                             haptics.confirm()
-                            RelayManager.acceptPendingCameraRequest(context)
+                            if (screenRequest) {
+                                RelayManager.openPendingScreenConsent(context)
+                            } else {
+                                RelayManager.acceptPendingCameraRequest(context)
+                            }
                         },
                         modifier = Modifier
                             .weight(1f)
@@ -238,7 +248,7 @@ private fun PendingCard() {
                         ),
                     ) {
                         Text(
-                            "Accept",
+                            if (screenRequest) "Review" else "Accept",
                             style = BenchType.Label,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -253,8 +263,13 @@ private fun PendingCard() {
             }
         }
         Text(
-            "Accepting starts an end-to-end encrypted stream to this device. " +
-                "The stream shows a notification with a Stop action the whole time.",
+            if (screenRequest) {
+                "Review opens Android's system screen-share confirmation. " +
+                    "Only that system dialog approves capture; the stream has a Stop action while it is live."
+            } else {
+                "Accepting starts an end-to-end encrypted stream to this device. " +
+                    "The stream shows a notification with a Stop action the whole time."
+            },
             style = BenchType.Body,
             color = scheme.onSurfaceVariant,
         )
@@ -290,7 +305,11 @@ private fun StreamingPanel(session: CameraSession) {
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                "Streaming to ${session.requesterName}",
+                if (session.screenShare) {
+                    "Sharing screen with ${session.requesterName}"
+                } else {
+                    "Streaming to ${session.requesterName}"
+                },
                 style = BenchType.Section,
                 color = scheme.onSurface,
             )
@@ -301,12 +320,21 @@ private fun StreamingPanel(session: CameraSession) {
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
         ) {
-            CameraPreviewSurface(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(MaterialTheme.shapes.medium)
-                    .border(1.dp, scheme.outlineVariant, MaterialTheme.shapes.medium),
-            )
+            if (session.screenShare) {
+                ScreenSharePlaceholder(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(MaterialTheme.shapes.medium)
+                        .border(1.dp, scheme.outlineVariant, MaterialTheme.shapes.medium),
+                )
+            } else {
+                CameraPreviewSurface(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(MaterialTheme.shapes.medium)
+                        .border(1.dp, scheme.outlineVariant, MaterialTheme.shapes.medium),
+                )
+            }
         }
         Column(
             modifier = Modifier
@@ -342,21 +370,23 @@ private fun StreamingPanel(session: CameraSession) {
                 },
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ControlTile(
-                    caption = "Lens",
-                    value = if (session.lens == CameraLens.FRONT) "Front" else "Back",
-                    onClickLabel = "Flip lens",
-                    onClick = { CameraStreamService.toggleLens() },
-                    modifier = Modifier.weight(1f),
-                )
-                ControlTile(
-                    caption = "Torch",
-                    value = if (session.torchOn) "On" else "Off",
-                    onClickLabel = "Toggle torch",
-                    active = session.torchOn,
-                    onClick = { CameraStreamService.setTorch(!session.torchOn) },
-                    modifier = Modifier.weight(1f),
-                )
+                if (!session.screenShare) {
+                    ControlTile(
+                        caption = "Lens",
+                        value = if (session.lens == CameraLens.FRONT) "Front" else "Back",
+                        onClickLabel = "Flip lens",
+                        onClick = { CameraStreamService.toggleLens() },
+                        modifier = Modifier.weight(1f),
+                    )
+                    ControlTile(
+                        caption = "Torch",
+                        value = if (session.torchOn) "On" else "Off",
+                        onClickLabel = "Toggle torch",
+                        active = session.torchOn,
+                        onClick = { CameraStreamService.setTorch(!session.torchOn) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 ControlTile(
                     caption = "Rotate",
                     value = "${session.rotationDeg}\u00B0",
@@ -367,6 +397,38 @@ private fun StreamingPanel(session: CameraSession) {
             }
             StopButton()
         }
+    }
+}
+
+@Composable
+private fun ScreenSharePlaceholder(modifier: Modifier = Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier = modifier
+            .background(scheme.surface)
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_eye),
+            contentDescription = null,
+            tint = scheme.primary,
+            modifier = Modifier.size(32.dp),
+        )
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "Screen capture is live",
+            style = BenchType.Section,
+            color = scheme.onSurface,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "The trusted device sees your screen. Stop sharing here or from the desktop.",
+            style = BenchType.Body,
+            color = scheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

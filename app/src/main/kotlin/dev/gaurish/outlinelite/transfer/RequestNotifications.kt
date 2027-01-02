@@ -93,6 +93,17 @@ internal object RequestNotifications {
         )
     }
 
+    /** Reports a live-screen decline without file-transfer wording. */
+    fun showScreenDeclined(context: Context, requestId: String, reason: DeclineReason) {
+        RelayManager.showOneShotNotification(
+            context,
+            key = "screen-decline-$requestId",
+            sending = false,
+            title = "Screen request declined (${reason.wire})",
+            message = "The desktop did not start live screen sharing",
+        )
+    }
+
     /** Reports a decline to the requester side. */
     fun showDeclined(context: Context, requestId: String, reason: DeclineReason) {
         RelayManager.showOneShotNotification(

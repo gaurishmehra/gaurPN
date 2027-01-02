@@ -9,18 +9,17 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import dev.gaurish.outlinelite.MainActivity
 import dev.gaurish.outlinelite.R
+import dev.gaurish.outlinelite.ScreenConsentActivity
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Camera-stream surfaces: the high-priority Accept/Decline prompt and the
- * ongoing streaming notification. The prompt mirrors [ApprovalNotifications]:
- * the actions only send a broadcast (never start an activity), the tap is the
- * user interaction that lets the phone start a camera foreground service on
- * Android 14+, and the window is the request's own 120 s expiry, enforced by
- * the system via setTimeoutAfter. The stream notification carries the Stop
- * action; the service owns its lifecycle (startForeground / stopForeground).
- * Both notifications' content intent opens the in-app preview screen, where
- * the same prompt and controls live.
+ * Camera-stream surfaces: high-priority request prompts and the ongoing
+ * streaming notification. Camera prompts keep Accept/Decline broadcasts; the
+ * tap supplies the Android 14+ foreground-service interaction. Screen prompts
+ * instead open the system MediaProjection consent directly and retain only a
+ * Decline action, so there is no second app-level approval. The request's own
+ * 120 s expiry is enforced with setTimeoutAfter. The stream notification
+ * carries Stop; the service owns startForeground / stopForeground.
  *
  * The prompt is private on the lock screen: the requester's name is visible
  * only after unlock.
@@ -34,11 +33,7 @@ internal object CameraRequestNotifications {
     const val ACTION_STOP = "dev.gaurish.outlinelite.CAMERA_STOP"
     const val EXTRA_REQUEST_ID = "camera_request_id"
 
-    /**
-     * Set on both camera notifications' content intents: tapping the
-     * notification opens the preview screen, where the prompt (with its
-     * Accept/Decline actions) or the live controls are.
-     */
+    /** Set on camera notification content intents to open the preview screen. */
     const val EXTRA_ROUTE_CAMERA = "camera_route_preview"
 
     /**
@@ -53,7 +48,7 @@ internal object CameraRequestNotifications {
     /** Notification id of the streaming foreground service. */
     const val STREAM_NOTIFICATION_ID = 4042
 
-    /** Posts the Accept/Decline prompt. False when notifications are blocked. */
+    /** Posts the request entry point. False when notifications are blocked. */
     fun showPrompt(context: Context, request: RequestEnvelope, notifId: Int): Boolean {
         return runCatching {
             NotificationChannels.ensureChannel(
@@ -72,19 +67,42 @@ internal object CameraRequestNotifications {
             }
 
             val label = requesterLabel(request.requesterName, request.trustId)
-            val body = context.getString(R.string.camera_prompt_body, label)
-            val accept = action(context, request.requestId, ACTION_ACCEPT, nextRequestCode())
+            val title = if (request.kind == RequestKind.SCREEN) {
+                R.string.screen_prompt_title
+            } else {
+                R.string.camera_prompt_title
+            }
+            val body = if (request.kind == RequestKind.SCREEN) {
+                context.getString(R.string.screen_prompt_body, label)
+            } else {
+                context.getString(R.string.camera_prompt_body, label)
+            }
+            val publicText = if (request.kind == RequestKind.SCREEN) {
+                context.getString(R.string.screen_prompt_public)
+            } else {
+                context.getString(R.string.camera_prompt_public)
+            }
+            val screen = request.kind == RequestKind.SCREEN
+            val accept = if (screen) {
+                null
+            } else {
+                action(context, request.requestId, ACTION_ACCEPT, nextRequestCode())
+            }
             val decline = action(context, request.requestId, ACTION_DECLINE, nextRequestCode())
-            val content = contentIntent(context, nextRequestCode())
+            val content = if (screen) {
+                screenConsentIntent(context, request, notifId)
+            } else {
+                contentIntent(context, nextRequestCode())
+            }
             val publicVersion = NotificationCompat.Builder(context, PROMPT_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_key)
-                .setContentTitle(context.getString(R.string.camera_prompt_title))
-                .setContentText(context.getString(R.string.camera_prompt_public))
+                .setContentTitle(context.getString(title))
+                .setContentText(publicText)
                 .build()
 
-            val notification = NotificationCompat.Builder(context, PROMPT_CHANNEL_ID)
+            val builder = NotificationCompat.Builder(context, PROMPT_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_key)
-                .setContentTitle(context.getString(R.string.camera_prompt_title))
+                .setContentTitle(context.getString(title))
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setContentIntent(content)
@@ -98,10 +116,11 @@ internal object CameraRequestNotifications {
                 .setTimeoutAfter(
                     (request.expiresTs - System.currentTimeMillis()).coerceAtLeast(1_000L),
                 )
-                .addAction(0, context.getString(R.string.camera_action_accept), accept)
-                .addAction(0, context.getString(R.string.camera_action_decline), decline)
-                .build()
-            manager.notify(notifId, notification)
+            if (accept != null) {
+                builder.addAction(0, context.getString(R.string.camera_action_accept), accept)
+            }
+            builder.addAction(0, context.getString(R.string.camera_action_decline), decline)
+            manager.notify(notifId, builder.build())
             true
         }.getOrDefault(false)
     }
@@ -115,7 +134,7 @@ internal object CameraRequestNotifications {
      * one place; the service posts it via startForeground with the camera
      * foreground-service type.
      */
-    fun buildStreamNotification(context: Context, requesterName: String): Notification {
+    fun buildStreamNotification(context: Context, requesterName: String, screenShare: Boolean = false): Notification {
         NotificationChannels.ensureChannel(
             context,
             STREAM_CHANNEL_ID,
@@ -132,12 +151,14 @@ internal object CameraRequestNotifications {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val title = if (screenShare) R.string.screen_stream_title else R.string.camera_stream_title
+        val body = if (screenShare) R.string.screen_stream_body else R.string.camera_stream_body
         return NotificationCompat.Builder(context, STREAM_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_key)
-            .setContentTitle(context.getString(R.string.camera_stream_title))
+            .setContentTitle(context.getString(title))
             .setContentText(
                 context.getString(
-                    R.string.camera_stream_body,
+                    body,
                     singleLineDisplayName(requesterName),
                 ),
             )
@@ -149,6 +170,18 @@ internal object CameraRequestNotifications {
             .addAction(0, context.getString(R.string.camera_action_stop), stop)
             .build()
     }
+
+    /** Screen notifications open the OS consent dialog, not another app Accept. */
+    private fun screenConsentIntent(
+        context: Context,
+        request: RequestEnvelope,
+        notifId: Int,
+    ): PendingIntent = PendingIntent.getActivity(
+        context,
+        notifId,
+        ScreenConsentActivity.intent(context, request, notifId),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
 
     /**
      * Opens the preview screen on a notification tap, so the prompt or the

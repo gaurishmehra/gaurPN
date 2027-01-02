@@ -34,6 +34,16 @@ func (c *wsClient) WriteJSON(v interface{}) error {
 	return c.conn.WriteJSON(v)
 }
 
+// WriteJSONWithDeadline keeps the deadline and write under the same lock as
+// every other writer, so a keepalive cannot shorten another writer's deadline.
+func (c *wsClient) WriteJSONWithDeadline(v interface{}, timeout time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
+	defer c.conn.SetWriteDeadline(time.Time{})
+	return c.conn.WriteJSON(v)
+}
+
 func (c *wsClient) WriteMessage(messageType int, data []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -178,6 +188,7 @@ type daemonSession struct {
 	status          *StatusPublisher
 	statusWarned    map[string]bool
 	statusWarnOrder []string
+	screens         *screenCaptureRegistry
 }
 
 func runDaemon(cfg Config) {
@@ -248,6 +259,7 @@ func runDaemon(cfg Config) {
 		localMedia:      localMedia,
 		status:          statusPublisher,
 		statusWarned:    make(map[string]bool),
+		screens:         newScreenCaptureRegistry(),
 	}
 	for {
 		connected := session.runOnce()
@@ -312,6 +324,7 @@ func (s *daemonSession) runOnce() bool {
 		_, msgBytes, err := client.ReadMessage()
 		if err != nil {
 			clipCancel()
+			s.screens.cancelAll()
 			s.sender.Set(nil, nil)
 			s.broadcaster.Set(nil, nil)
 			s.status.SetWriter(nil)
@@ -372,7 +385,7 @@ func (s *daemonSession) runOnce() bool {
 		case "notification_event":
 			go handleIncomingNotification(cfg, s.peerCryptoKey, client, envelope)
 		case "sealed":
-			go handleIncomingSealed(cfg, s.relayToken, s.peerCryptoKey, client, s.mpris, s.localMedia, envelope)
+			go handleIncomingSealed(cfg, s.relayToken, s.peerCryptoKey, client, s.mpris, s.localMedia, envelope, s.screens)
 		}
 	}
 
